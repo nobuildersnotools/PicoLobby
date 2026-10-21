@@ -1,6 +1,7 @@
 use crate::configuration::antispam::AntispamConfig;
 use crate::configuration::boss_bar::EnabledBossBarConfig;
 use crate::configuration::commands::CommandsConfig;
+use crate::configuration::fly_config::FlyConfig;
 use crate::configuration::lobby::{
     LobbyNpcConfig, PrivateMessagesConfig, SelectorItemConfig, VisibilityToggleConfig,
 };
@@ -94,6 +95,24 @@ pub enum TitleType {
     Title(String),
     Subtitle(String),
     Both { title: String, subtitle: String },
+}
+
+const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 15;
+
+pub struct Fly {
+    pub allow_flight: bool,
+    pub flying: bool,
+    pub flying_speed: f32,
+}
+
+impl Default for Fly {
+    fn default() -> Self {
+        Self {
+            allow_flight: false,
+            flying: false,
+            flying_speed: 0.05,
+        }
+    }
 }
 
 pub struct Title {
@@ -298,7 +317,8 @@ pub struct ServerState {
     reply_to_status: bool,
     accept_transfers: bool,
     allow_unsupported_versions: bool,
-    allow_flight: bool,
+    fly: Fly,
+    keep_alive_interval_secs: u64,
     server_commands: ServerCommands,
 }
 
@@ -491,8 +511,19 @@ impl ServerState {
         self.allow_unsupported_versions
     }
 
-    pub const fn allow_flight(&self) -> bool {
-        self.allow_flight
+    pub const fn fly(&self) -> &Fly {
+        &self.fly
+    }
+
+    /// Keep-alive period for modern clients; a zero value (e.g. a defaulted
+    /// state) falls back to the vanilla interval.
+    pub const fn keep_alive_interval(&self) -> Duration {
+        let secs = if self.keep_alive_interval_secs == 0 {
+            DEFAULT_KEEP_ALIVE_INTERVAL_SECS
+        } else {
+            self.keep_alive_interval_secs
+        };
+        Duration::from_secs(secs)
     }
 
     pub const fn accept_transfers(&self) -> bool {
@@ -948,7 +979,8 @@ pub struct ServerStateBuilder {
     is_player_listed: bool,
     reply_to_status: bool,
     allow_unsupported_versions: bool,
-    allow_flight: bool,
+    fly: Fly,
+    keep_alive_interval_secs: Option<u64>,
     accept_transfers: bool,
     server_commands: ServerCommands,
 }
@@ -1250,8 +1282,17 @@ impl ServerStateBuilder {
         self
     }
 
-    pub const fn set_allow_flight(&mut self, allow_flight: bool) -> &mut Self {
-        self.allow_flight = allow_flight;
+    pub const fn set_fly(&mut self, fly: &FlyConfig) -> &mut Self {
+        self.fly = Fly {
+            allow_flight: fly.allow_flight,
+            flying: fly.flying,
+            flying_speed: fly.flying_speed,
+        };
+        self
+    }
+
+    pub const fn keep_alive_interval_secs(&mut self, secs: u64) -> &mut Self {
+        self.keep_alive_interval_secs = Some(secs);
         self
     }
 
@@ -1494,7 +1535,10 @@ impl ServerStateBuilder {
             is_player_listed: self.is_player_listed,
             reply_to_status: self.reply_to_status,
             allow_unsupported_versions: self.allow_unsupported_versions,
-            allow_flight: self.allow_flight,
+            fly: self.fly,
+            keep_alive_interval_secs: self
+                .keep_alive_interval_secs
+                .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_SECS),
             accept_transfers: self.accept_transfers,
             server_commands: self.server_commands,
         })

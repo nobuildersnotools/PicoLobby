@@ -221,8 +221,9 @@ fn apply_core_options(
         .reduced_debug_info(cfg.reduced_debug_info)
         .set_player_listed(cfg.tab_list.player_listed)
         .set_reply_to_status(cfg.server_list.reply_to_status)
-        .set_allow_unsupported_versions(cfg.allow_unsupported_versions)
-        .set_allow_flight(cfg.allow_flight)
+        .set_allow_unsupported_versions(cfg.connection.allow_unsupported_versions)
+        .keep_alive_interval_secs(cfg.connection.keep_alive_interval_seconds)
+        .set_fly(&cfg.fly)
         .set_accept_transfers(cfg.accept_transfers);
     Ok(())
 }

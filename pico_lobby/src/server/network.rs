@@ -310,7 +310,11 @@ async fn process_packet(
         broadcast_join_message(server_state, session_id).await;
     }
 
-    client_data.enable_keep_alive_if_needed().await;
+    client_data
+        .enable_keep_alive_if_needed(async {
+            server_state.read().await.keep_alive_interval()
+        })
+        .await;
 
     Ok(())
 }

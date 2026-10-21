@@ -1,7 +1,9 @@
 use crate::configuration::boss_bar::BossBarConfig;
 use crate::configuration::commands::CommandsConfig;
 use crate::configuration::compression::CompressionConfig;
+use crate::configuration::connection_config::ConnectionConfig;
 use crate::configuration::env_placeholders::{EnvPlaceholderError, expand_env_placeholders};
+use crate::configuration::fly_config::FlyConfig;
 use crate::configuration::forwarding::ForwardingConfig;
 use crate::configuration::game_mode_config::GameModeConfig;
 use crate::configuration::lobby::LobbyConfig;
@@ -14,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::{fs, io};
 use thiserror::Error;
+use tracing::warn;
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -48,6 +51,8 @@ pub struct Config {
 
     pub server_list: ServerListConfig,
 
+    pub connection: ConnectionConfig,
+
     pub lobby: LobbyConfig,
 
     /// Message sent to the player after spawning in the world.
@@ -70,9 +75,15 @@ pub struct Config {
 
     pub reduced_debug_info: bool,
 
-    pub allow_unsupported_versions: bool,
+    pub fly: FlyConfig,
 
-    pub allow_flight: bool,
+    /// Deprecated: use `connection.allow_unsupported_versions`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_unsupported_versions: Option<bool>,
+
+    /// Deprecated: use `fly.allow_flight`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_flight: Option<bool>,
 
     pub accept_transfers: bool,
 
@@ -90,6 +101,7 @@ impl Default for Config {
         Self {
             bind: "0.0.0.0:25565".into(),
             server_list: ServerListConfig::default(),
+            connection: ConnectionConfig::default(),
             lobby: LobbyConfig::default(),
             welcome_message: "Welcome to PicoLobby!".into(),
             action_bar: "Welcome to PicoLobby!".into(),
@@ -104,10 +116,27 @@ impl Default for Config {
             compression: CompressionConfig::default(),
             title: TitleConfig::default(),
             scoreboard: ScoreboardConfig::default(),
-            allow_unsupported_versions: false,
-            allow_flight: false,
+            fly: FlyConfig::default(),
+            allow_unsupported_versions: None,
+            allow_flight: None,
             accept_transfers: false,
             commands: CommandsConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Moves values from deprecated top-level keys into their new sections.
+    fn migrate_deprecated_fields(&mut self) {
+        if let Some(allow_unsupported_versions) = self.allow_unsupported_versions.take() {
+            warn!(
+                "`allow_unsupported_versions` is deprecated, move it to `[connection] allow_unsupported_versions`"
+            );
+            self.connection.allow_unsupported_versions = allow_unsupported_versions;
+        }
+        if let Some(allow_flight) = self.allow_flight.take() {
+            warn!("`allow_flight` is deprecated, move it to `[fly] allow_flight`");
+            self.fly.allow_flight = allow_flight;
         }
     }
 }
@@ -125,7 +154,8 @@ pub fn load_or_create<P: AsRef<Path>>(path: P) -> Result<Config, ConfigError> {
             create_default_config(path)
         } else {
             let expanded_toml_str = expand_env_placeholders(&raw_toml_str)?;
-            let cfg: Config = toml::from_str(expanded_toml_str.as_ref())?;
+            let mut cfg: Config = toml::from_str(expanded_toml_str.as_ref())?;
+            cfg.migrate_deprecated_fields();
             Ok(cfg)
         }
     } else {
@@ -196,6 +226,29 @@ fn inline_npc_skins(toml_str: &str) -> String {
 mod tests {
     use super::*;
     use crate::configuration::antispam::{DEFAULT_CHAT_ANTISPAM_MESSAGE, DEFAULT_CHAT_COOLDOWN_MS};
+
+    #[test]
+    fn deprecated_top_level_keys_migrate_into_sections() {
+        let mut cfg: Config =
+            toml::from_str("allow_flight = true\nallow_unsupported_versions = true\n").unwrap();
+        cfg.migrate_deprecated_fields();
+
+        assert!(cfg.fly.allow_flight);
+        assert!(cfg.connection.allow_unsupported_versions);
+        assert!(cfg.allow_flight.is_none());
+        assert!(cfg.allow_unsupported_versions.is_none());
+    }
+
+    #[test]
+    fn default_config_does_not_serialize_deprecated_keys() {
+        let serialized = toml::to_string(&Config::default()).unwrap();
+        let table: toml::Table = toml::from_str(&serialized).unwrap();
+
+        assert!(table.contains_key("fly"));
+        assert!(table.contains_key("connection"));
+        assert!(!table.contains_key("allow_flight"));
+        assert!(!table.contains_key("allow_unsupported_versions"));
+    }
 
     #[test]
     fn default_config_includes_antispam_defaults() {

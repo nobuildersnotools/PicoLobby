@@ -78,7 +78,9 @@ impl ClientData {
 
     // Keep alive
 
-    pub async fn enable_keep_alive_if_needed(&self) {
+    /// Arms the keep-alive timer once the client is ready for it. `modern_period`
+    /// is only awaited when the timer actually needs arming.
+    pub async fn enable_keep_alive_if_needed(&self, modern_period: impl Future<Output = Duration>) {
         if self.client().await.should_enable_keep_alive() {
             if self
                 .protocol_version()
@@ -89,7 +91,7 @@ impl ClientData {
                 let period = Duration::from_secs(2);
                 self.interval().await.set_interval_at(start, period).await;
             } else {
-                let period = Duration::from_secs(15);
+                let period = modern_period.await;
                 self.interval().await.set_interval(period).await;
             }
             self.client().await.set_keep_alive_enabled();
