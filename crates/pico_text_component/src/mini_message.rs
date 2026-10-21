@@ -133,6 +133,8 @@ pub fn parse_mini_message(input: &str) -> Result<Component, MiniMessageError> {
     let len = bytes.len();
     let mut flat: Vec<Component> = Vec::new();
     let mut style_stack: Vec<Style> = vec![Style::default()];
+    // Opening tag name for each `style_stack` entry, so a closing tag pops back to its match.
+    let mut tag_stack: Vec<&[u8]> = vec![b""];
     let mut text_start = 0;
     let mut pos = 0;
 
@@ -178,8 +180,11 @@ pub fn parse_mini_message(input: &str) -> Result<Component, MiniMessageError> {
 
                 if is_closing {
                     if is_styling_tag(name_bytes) {
-                        if style_stack.len() > 1 {
-                            style_stack.pop();
+                        if let Some(idx) = tag_stack.iter().rposition(|tag| *tag == name_bytes)
+                            && idx > 0
+                        {
+                            style_stack.truncate(idx);
+                            tag_stack.truncate(idx);
                         }
                     } else if name_bytes != b"newline" {
                         let tag = String::from_utf8_lossy(name_bytes).into_owned();
@@ -193,6 +198,7 @@ pub fn parse_mini_message(input: &str) -> Result<Component, MiniMessageError> {
                         let mut new_style = *style_stack.last().unwrap();
                         apply_styling_tag(name_bytes, &mut new_style);
                         style_stack.push(new_style);
+                        tag_stack.push(name_bytes);
                     }
                 } else {
                     let tag = String::from_utf8_lossy(name_bytes).into_owned();
@@ -258,6 +264,26 @@ fn memchr_semi(haystack: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_outer_tag_also_closes_inner_tags() {
+        let result = parse_mini_message("<red>a<bold>b</red>c").unwrap();
+        let parts: Vec<_> = result
+            .extra
+            .iter()
+            .map(|c| (c.text.as_str(), c.color.as_deref(), c.bold))
+            .collect();
+        assert_eq!(
+            parts,
+            vec![("a", Some("red"), false), ("b", Some("red"), true), ("c", None, false)]
+        );
+    }
+
+    #[test]
+    fn unmatched_closing_tag_keeps_current_style() {
+        let result = parse_mini_message("<red>a</bold>b").unwrap();
+        assert!(result.extra.iter().all(|c| c.color.as_deref() == Some("red")));
+    }
 
     #[test]
     fn test_example_from_prompt_nested() {
