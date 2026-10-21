@@ -341,10 +341,10 @@ fn truncate_utf8(value: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub mod tests {
     use super::*;
 
-    pub(crate) fn settings(key: [u8; 16]) -> FloodgateSettings {
+    pub fn settings(key: [u8; 16]) -> FloodgateSettings {
         FloodgateSettings {
             key,
             education_enabled: true,
@@ -355,7 +355,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn encrypted_hostname(key: [u8; 16], data: &str) -> String {
+    pub fn encrypted_hostname(key: [u8; 16], data: &str) -> String {
         let cipher = Aes128Gcm::new_from_slice(&key).unwrap();
         let iv = [7u8; IV_LENGTH];
         let nonce = Nonce::try_from(&iv[..]).expect("valid test nonce");
@@ -369,7 +369,7 @@ pub(crate) mod tests {
         )
     }
 
-    pub(crate) fn standard_data() -> String {
+    pub fn standard_data() -> String {
         [
             "0",
             "Player",

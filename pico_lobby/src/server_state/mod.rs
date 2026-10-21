@@ -1717,7 +1717,7 @@ mod tests {
         // treat entity id 0 specially.
         assert_eq!(client.entity_id(), 1);
         assert_eq!(client.lobby_session_id(), None);
-        assert!(server_state.plan_lobby_recipients(None).is_empty());
+        assert_eq!(server_state.plan_lobby_recipients(None).len(), 0);
 
         server_state.increment();
         server_state.increment();
@@ -2036,7 +2036,7 @@ mod tests {
                 .iter()
                 .any(|s| s.username == "hidden")
         );
-        assert!(join_plan.existing_recipients.is_empty());
+        assert_eq!(join_plan.existing_recipients.len(), 0);
     }
 
     fn server_with_destinations(destinations: Vec<LobbyDestination>) -> ServerState {

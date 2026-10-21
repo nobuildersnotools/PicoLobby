@@ -60,13 +60,12 @@ impl<R: Read> NbtReader<R> {
             .ok_or_else(|| Error::Message("Invalid int array length".into()))?;
         let mut buf = vec![0u8; byte_len];
         self.reader.read_exact(&mut buf)?;
-        buf.chunks_exact(4)
-            .map(|c| {
-                let bytes = <[u8; 4]>::try_from(c)
-                    .map_err(|_| Error::Message("Invalid int array chunk length".into()))?;
-                Ok(i32::from_be_bytes(bytes))
-            })
-            .collect()
+        Ok(buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| i32::from_be_bytes(*bytes))
+            .collect())
     }
 
     fn read_long_array(&mut self) -> Result<Vec<i64>> {
@@ -78,13 +77,12 @@ impl<R: Read> NbtReader<R> {
             .ok_or_else(|| Error::Message("Invalid long array length".into()))?;
         let mut buf = vec![0u8; byte_len];
         self.reader.read_exact(&mut buf)?;
-        buf.chunks_exact(8)
-            .map(|c| {
-                let bytes = <[u8; 8]>::try_from(c)
-                    .map_err(|_| Error::Message("Invalid long array chunk length".into()))?;
-                Ok(i64::from_be_bytes(bytes))
-            })
-            .collect()
+        Ok(buf
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|bytes| i64::from_be_bytes(*bytes))
+            .collect())
     }
 
     fn read_value(&mut self, tag_id: u8) -> Result<Value> {

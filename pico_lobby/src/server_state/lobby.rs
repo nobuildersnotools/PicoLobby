@@ -1517,7 +1517,7 @@ mod tests {
         let solo = state.insert(session(Uuid::from_u128(1), "solo"));
         let plan = state.plan_join_visibility(solo.session_id).unwrap();
         assert!(plan.existing_sessions.is_empty());
-        assert!(plan.existing_recipients.is_empty());
+        assert_eq!(plan.existing_recipients.len(), 0);
 
         // second player sees the solo in existing; solo is in recipients
         let second = state.insert(session(Uuid::from_u128(2), "second"));

@@ -1448,7 +1448,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(raw_packet.packet_id(), Some(packet_id));
-            assert!(!raw_packet.data().is_empty());
+            assert_ne!(raw_packet.data().len(), 0);
         }
     }
 
