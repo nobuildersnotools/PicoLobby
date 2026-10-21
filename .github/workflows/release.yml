@@ -10,13 +10,13 @@ on:
     tags:
       - 'v*'
     paths:
-      - 'binaries/**'
       - 'crates/**'
       - 'data/generated/**'
+      - 'docker/Dockerfile.ci'
       - 'java_wrapper/**'
+      - 'pico_libraries/**'
       - 'Cargo.lock'
       - 'Cargo.toml'
-      - 'docker/Dockerfile.ci'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,37 +26,29 @@ env:
   CARGO_TERM_COLOR: always
   BINARY_NAME: pico_lobby
   LIB_NAME: pico_lobby_lib
+  ZIG_VERSION: 0.14.1
+  CARGO_ZIGBUILD_VERSION: 0.23.0
+  GLIBC_VERSION: '2.28'
 
 jobs:
-  build-linux:
+  build-linux-musl:
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             name: linux-x86_64-musl
             runner: ubuntu-latest
-            library: false
           - target: aarch64-unknown-linux-musl
             name: linux-aarch64-musl
             runner: ubuntu-24.04-arm
-            library: false
-          - target: x86_64-unknown-linux-gnu
-            name: linux-x86_64-gnu
-            runner: ubuntu-latest
-            library: true
-          - target: aarch64-unknown-linux-gnu
-            name: linux-aarch64-gnu
-            runner: ubuntu-24.04-arm
-            library: true
 
     runs-on: ${{ matrix.runner }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install musl-tools
-        if: contains(matrix.target, 'musl')
         run: |
           sudo apt-get update -y
           sudo apt-get install -y musl-tools
@@ -65,7 +57,7 @@ jobs:
         run: rustup target add ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -76,19 +68,68 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ matrix.target }}-
             ${{ runner.os }}-${{ runner.arch }}-cargo-
 
-      # Build Command:
-      # If matrix.library is true (GNU), we add --lib to build the .so file
-      # If false (Musl), we only build the binary to avoid the "cdylib not supported" error
       - name: Build
+        run: cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
+
+      - name: Prepare artifacts
         run: |
-          if [ "${{ matrix.library }}" = "true" ]; then
-            cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }} --lib
-          else
-            cargo build --release --target ${{ matrix.target }} --bin ${{ env.BINARY_NAME }}
-          fi
+          mkdir -p artifacts
+          cp target/${{ matrix.target }}/release/${{ env.BINARY_NAME }} artifacts/
+          cd artifacts && tar -czf ../${{ env.BINARY_NAME }}_${{ matrix.name }}.tar.gz *
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}_${{ matrix.name }}
+          path: ${{ env.BINARY_NAME }}_${{ matrix.name }}.tar.gz
+
+  build-linux-gnu:
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            name: linux-x86_64-gnu
+            runner: ubuntu-latest
+            zig-arch: x86_64
+          - target: aarch64-unknown-linux-gnu
+            name: linux-aarch64-gnu
+            runner: ubuntu-24.04-arm
+            zig-arch: aarch64
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Zig
+        run: |
+          curl -fsSLO "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.zig-arch }}-linux-${ZIG_VERSION}.tar.xz"
+          tar -xf "zig-${{ matrix.zig-arch }}-linux-${ZIG_VERSION}.tar.xz"
+          echo "$PWD/zig-${{ matrix.zig-arch }}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-zigbuild-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-zigbuild-${{ matrix.target }}-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-zigbuild-
+
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked --version "${CARGO_ZIGBUILD_VERSION}"
+
+      - name: Build
+        run: cargo zigbuild --release --lib --bin ${{ env.BINARY_NAME }} --target "${{ matrix.target }}.${GLIBC_VERSION}"
 
       - name: Upload Library for Java
-        if: matrix.library == true
         uses: actions/upload-artifact@v4
         with:
           name: lib-${{ matrix.name }}
@@ -111,13 +152,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install toolchain
         run: rustup target add aarch64-apple-darwin
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -154,13 +195,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install toolchain
         run: rustup target add x86_64-pc-windows-msvc
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -195,7 +236,7 @@ jobs:
   build-java:
     runs-on: ubuntu-latest
     needs:
-      - build-linux
+      - build-linux-gnu
       - build-macos
       - build-windows
 
@@ -205,7 +246,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -271,7 +312,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     needs:
-      - build-linux
+      - build-linux-musl
 
     permissions:
       contents: read
@@ -284,7 +325,7 @@ jobs:
           echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download Build Artifact
         uses: actions/download-artifact@v4
@@ -395,6 +436,7 @@ jobs:
         run: |
           docker buildx imagetools inspect ghcr.io/${{ env.REPO_LC }}:${{ steps.meta.outputs.version }}
 
+
   release:
     permissions:
       contents: write
@@ -402,14 +444,15 @@ jobs:
     runs-on: ubuntu-latest
 
     needs:
-      - build-linux
+      - build-linux-musl
+      - build-linux-gnu
       - build-macos
       - build-windows
       - build-java
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
