@@ -1335,6 +1335,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(chunk_packet))
             .encode_packet(ProtocolVersion::V1_9_3)
@@ -1440,6 +1441,7 @@ mod tests {
                 biome_index: 1,
                 dimension_height: 256,
                 dimension_min_y: 0,
+                has_sky_light: true,
             });
             let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(packet))
                 .encode_packet(protocol_version)
@@ -1458,6 +1460,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(packet))
             .encode_packet(ProtocolVersion::V1_8)
@@ -1491,6 +1494,7 @@ mod tests {
                 biome_index: 1,
                 dimension_height: 256,
                 dimension_min_y: 0,
+                has_sky_light: true,
             });
             let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(packet))
                 .encode_packet(protocol_version)
@@ -1527,6 +1531,7 @@ mod tests {
                 biome_index: 1,
                 dimension_height: 256,
                 dimension_min_y: 0,
+                has_sky_light: true,
             });
             let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(packet))
                 .encode_packet(protocol_version)
@@ -1556,6 +1561,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let raw_packet = PacketRegistry::ChunkDataAndUpdateLight(Box::new(packet))
             .encode_packet(ProtocolVersion::V1_13)

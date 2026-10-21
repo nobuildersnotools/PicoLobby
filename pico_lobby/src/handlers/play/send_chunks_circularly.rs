@@ -103,6 +103,7 @@ pub struct CircularChunkPacketIterator {
     biome_index: i32,
     pub dimension_height: i32,
     pub dimension_min_y: i32,
+    has_sky_light: bool,
     schematic_context: Option<WorldContext>,
     spiral_iterator: SpiralIterator,
     protocol_version: ProtocolVersion,
@@ -116,6 +117,7 @@ impl CircularChunkPacketIterator {
         world: Option<Arc<World>>,
         biome_index: i32,
         dimension_info: &DimensionInfo,
+        has_sky_light: bool,
         protocol_version: ProtocolVersion,
     ) -> Self {
         let (center_x, center_z) = center_chunk;
@@ -138,6 +140,7 @@ impl CircularChunkPacketIterator {
             biome_index,
             dimension_height: dimension_info.height,
             dimension_min_y: dimension_info.min_y,
+            has_sky_light,
             schematic_context,
             spiral_iterator: SpiralIterator::new(center_x, center_z, view_distance),
             protocol_version,
@@ -207,6 +210,7 @@ impl Iterator for CircularChunkPacketIterator {
             biome_index: self.biome_index,
             dimension_height: self.dimension_height,
             dimension_min_y: self.dimension_min_y,
+            has_sky_light: self.has_sky_light,
         };
 
         let packet = match &self.schematic_context {
@@ -251,6 +255,7 @@ mod tests {
             None,
             1,
             &dimension_info(),
+            true,
             ProtocolVersion::V1_17,
         );
 
@@ -266,7 +271,7 @@ mod tests {
     fn pre_v1_16_chunks_are_sent_without_light_update_packets() {
         for version in [ProtocolVersion::V1_8, ProtocolVersion::V1_12_2] {
             let mut iter =
-                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), version);
+                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), true, version);
 
             assert!(matches!(
                 iter.next(),
@@ -283,7 +288,7 @@ mod tests {
     fn v1_14_and_v1_15_chunks_are_followed_by_light_updates() {
         for version in [ProtocolVersion::V1_14_4, ProtocolVersion::V1_15_2] {
             let mut iter =
-                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), version);
+                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), true, version);
 
             assert!(matches!(
                 iter.next(),
@@ -305,6 +310,7 @@ mod tests {
             None,
             1,
             &dimension_info(),
+            true,
             ProtocolVersion::V1_18,
         );
 

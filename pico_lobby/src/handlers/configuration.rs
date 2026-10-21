@@ -170,6 +170,7 @@ fn prepare_chunk_packets(
                 world,
                 biome_id,
                 &dimension_info,
+                dimension.has_sky_light(),
                 protocol_version,
             )
         })

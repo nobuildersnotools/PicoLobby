@@ -47,6 +47,9 @@ pub struct ChunkData {
 
     // 1.18+
     v1_18_block_entities: LengthPaddedVec<ChunkBlockEntity>,
+
+    /// Pre-1.14 only: whether sections carry inline sky light arrays.
+    has_sky_light: bool,
 }
 
 impl EncodePacket for ChunkData {
@@ -103,6 +106,7 @@ impl ChunkData {
             ]),
             block_entities: LengthPaddedVec::default(),
             v1_18_block_entities: LengthPaddedVec::default(),
+            has_sky_light: context.has_sky_light,
         }
     }
 
@@ -151,6 +155,7 @@ impl ChunkData {
             data: EncodeAsBytes::new(data),
             block_entities: LengthPaddedVec::new(block_entities_legacy),
             v1_18_block_entities: LengthPaddedVec::new(block_entities),
+            has_sky_light: chunk_context.has_sky_light,
         }
     }
 
@@ -235,10 +240,15 @@ impl ChunkData {
 
         let mut payload_writer = BinaryWriter::default();
         if protocol_version == ProtocolVersion::V1_8 {
-            encode_v1_8_sections(self.data.inner(), &mut payload_writer)?;
+            encode_v1_8_sections(self.data.inner(), &mut payload_writer, self.has_sky_light)?;
         } else {
             for section in self.data.inner() {
-                encode_pre_v1_16_section(section, &mut payload_writer, protocol_version)?;
+                encode_pre_v1_16_section(
+                    section,
+                    &mut payload_writer,
+                    protocol_version,
+                    self.has_sky_light,
+                )?;
             }
         }
 
@@ -277,19 +287,20 @@ fn encode_pre_v1_16_section(
     section: &ChunkSection,
     writer: &mut BinaryWriter,
     protocol_version: ProtocolVersion,
+    has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
     if protocol_version == ProtocolVersion::V1_8 {
-        encode_v1_8_sections(std::slice::from_ref(section), writer)?;
+        encode_v1_8_sections(std::slice::from_ref(section), writer, has_sky_light)?;
         return Ok(());
     }
 
     if protocol_version.is_before_inclusive(ProtocolVersion::V1_7_6) {
-        encode_pre_flattening_section(section, writer)?;
+        encode_pre_flattening_section(section, writer, has_sky_light)?;
         return Ok(());
     }
 
     if protocol_version.is_before_inclusive(ProtocolVersion::V1_12_2) {
-        encode_v1_9_to_v1_12_section(section, writer, protocol_version)?;
+        encode_v1_9_to_v1_12_section(section, writer, protocol_version, has_sky_light)?;
         return Ok(());
     }
 
@@ -300,8 +311,22 @@ fn encode_pre_v1_16_section(
     }
 
     encode_flattened_section_blocks(section, writer, protocol_version)?;
-    writer.write_bytes(&vec![0; 2048])?;
-    writer.write_bytes(&vec![0xFF; 2048])?;
+    write_legacy_section_light(writer, has_sky_light)
+}
+
+/// Inline per-section light used before 1.14: block light, then sky light only
+/// in dimensions that have skylight.
+fn write_legacy_section_light(
+    writer: &mut BinaryWriter,
+    has_sky_light: bool,
+) -> Result<(), BinaryWriterError> {
+    const NO_BLOCK_LIGHT: [u8; 2048] = [0; 2048];
+    const FULL_SKY_LIGHT: [u8; 2048] = [0xFF; 2048];
+
+    writer.write_bytes(&NO_BLOCK_LIGHT)?;
+    if has_sky_light {
+        writer.write_bytes(&FULL_SKY_LIGHT)?;
+    }
     Ok(())
 }
 
@@ -332,6 +357,7 @@ fn encode_flattened_section_blocks(
 fn encode_v1_8_sections(
     sections: &[ChunkSection],
     writer: &mut BinaryWriter,
+    has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
     if sections
         .iter()
@@ -347,8 +373,10 @@ fn encode_v1_8_sections(
         for _ in sections {
             writer.write_bytes(&NO_BLOCK_LIGHT)?;
         }
-        for _ in sections {
-            writer.write_bytes(&FULL_SKY_LIGHT)?;
+        if has_sky_light {
+            for _ in sections {
+                writer.write_bytes(&FULL_SKY_LIGHT)?;
+            }
         }
         return Ok(());
     }
@@ -367,8 +395,10 @@ fn encode_v1_8_sections(
     for light in block_lights {
         writer.write_bytes(&light)?;
     }
-    for light in sky_lights {
-        writer.write_bytes(&light)?;
+    if has_sky_light {
+        for light in sky_lights {
+            writer.write_bytes(&light)?;
+        }
     }
 
     Ok(())
@@ -389,6 +419,7 @@ fn write_v1_8_block_state(writer: &mut BinaryWriter, state: u16) -> Result<(), B
 fn encode_pre_flattening_section(
     section: &ChunkSection,
     writer: &mut BinaryWriter,
+    has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
     let mut block_ids = Vec::with_capacity(4096);
     let mut metas = Vec::with_capacity(4096);
@@ -399,15 +430,14 @@ fn encode_pre_flattening_section(
 
     writer.write_bytes(&block_ids)?;
     writer.write_bytes(&pack_nibbles(&metas))?;
-    writer.write_bytes(&vec![0x00; 2048])?;
-    writer.write_bytes(&vec![0xFF; 2048])?;
-    Ok(())
+    write_legacy_section_light(writer, has_sky_light)
 }
 
 fn encode_v1_9_to_v1_12_section(
     section: &ChunkSection,
     writer: &mut BinaryWriter,
     protocol_version: ProtocolVersion,
+    has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
     // The section already holds this version's native pre-Flattening ids
     // (block_id << 4 | metadata), so they can be paletted directly.
@@ -427,10 +457,7 @@ fn encode_v1_9_to_v1_12_section(
         word.encode(writer, protocol_version)?;
     }
 
-    writer.write_bytes(&vec![0x00; 2048])?;
-    writer.write_bytes(&vec![0xFF; 2048])?;
-
-    Ok(())
+    write_legacy_section_light(writer, has_sky_light)
 }
 
 /// The section's per-version native block ids as `u16`. For pre-Flattening
@@ -550,7 +577,7 @@ mod tests {
             let section = ChunkSection::void(1);
             let mut writer = BinaryWriter::default();
 
-            encode_pre_v1_16_section(&section, &mut writer, protocol_version).unwrap();
+            encode_pre_v1_16_section(&section, &mut writer, protocol_version, true).unwrap();
 
             let bytes = writer.into_inner();
             assert_eq!(
@@ -571,6 +598,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_sections_only_carry_sky_light_in_dimensions_with_sky() {
+        let section = ChunkSection::void(1);
+        let encoded_len = |version, has_sky_light| {
+            let mut writer = BinaryWriter::default();
+            encode_pre_v1_16_section(&section, &mut writer, version, has_sky_light).unwrap();
+            writer.into_inner().len()
+        };
+
+        for version in [
+            ProtocolVersion::V1_7_6,
+            ProtocolVersion::V1_8,
+            ProtocolVersion::V1_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_13,
+            ProtocolVersion::V1_13_2,
+        ] {
+            assert_eq!(
+                encoded_len(version, true) - encoded_len(version, false),
+                2048,
+                "{version:?} must drop exactly one sky light array per section"
+            );
+        }
+        for version in [ProtocolVersion::V1_14, ProtocolVersion::V1_15_2] {
+            assert_eq!(encoded_len(version, true), encoded_len(version, false));
+        }
+    }
+
+    #[test]
     fn v1_14_full_chunk_payload_encodes_biomes_as_ints() {
         let chunk_data = ChunkData::void(VoidChunkContext {
             chunk_x: 0,
@@ -578,6 +633,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let mut writer = BinaryWriter::default();
 
@@ -608,7 +664,7 @@ mod tests {
         for version in [ProtocolVersion::V1_12_2, ProtocolVersion::V1_13_2] {
             let section = ChunkSection::void(1);
             let mut writer = BinaryWriter::default();
-            encode_pre_v1_16_section(&section, &mut writer, version).unwrap();
+            encode_pre_v1_16_section(&section, &mut writer, version, true).unwrap();
             let bytes = writer.into_inner();
 
             assert_eq!(bytes.len(), 6149, "wrong section size for {version:?}");
@@ -638,7 +694,7 @@ mod tests {
         let section = ChunkSection::void(1);
         let mut writer = BinaryWriter::default();
 
-        encode_pre_v1_16_section(&section, &mut writer, ProtocolVersion::V1_8).unwrap();
+        encode_pre_v1_16_section(&section, &mut writer, ProtocolVersion::V1_8, true).unwrap();
 
         let bytes = writer.into_inner();
         assert_eq!(
@@ -674,7 +730,7 @@ mod tests {
         let section = ChunkSection::void(1);
         let mut writer = BinaryWriter::default();
 
-        encode_pre_v1_16_section(&section, &mut writer, ProtocolVersion::V1_7_6).unwrap();
+        encode_pre_v1_16_section(&section, &mut writer, ProtocolVersion::V1_7_6, true).unwrap();
 
         let bytes = writer.into_inner();
         assert_eq!(
@@ -708,6 +764,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let mut writer = BinaryWriter::default();
 
@@ -783,6 +840,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         });
         let mut writer = BinaryWriter::default();
 

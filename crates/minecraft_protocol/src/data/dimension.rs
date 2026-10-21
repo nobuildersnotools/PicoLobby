@@ -19,6 +19,11 @@ impl Dimension {
         self as i8
     }
 
+    /// Whether the vanilla dimension has skylight (only the overworld does).
+    pub const fn has_sky_light(self) -> bool {
+        matches!(self, Self::Overworld)
+    }
+
     /// 1.20.5 dimension_type registry index
     ///   0: overworld, 1: overworld_caves, 2: the_end, 3: the_nether
     pub fn type_index_1_20_5(self) -> VarInt {

@@ -10,6 +10,9 @@ pub struct VoidChunkContext {
     pub biome_index: i32,
     pub dimension_height: i32,
     pub dimension_min_y: i32,
+    /// Whether the dimension has skylight. Pre-1.14 clients only read the
+    /// inline sky light arrays in dimensions that have skylight.
+    pub has_sky_light: bool,
 }
 
 pub struct WorldContext {

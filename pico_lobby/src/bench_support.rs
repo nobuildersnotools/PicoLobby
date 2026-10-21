@@ -296,7 +296,7 @@ pub fn lobby_heavy_config_parse() -> usize {
 }
 
 fn chunk_iterator(version: ProtocolVersion, view_distance: i32) -> CircularChunkPacketIterator {
-    CircularChunkPacketIterator::new((0, 0), view_distance, None, 1, &dimension_info(), version)
+    CircularChunkPacketIterator::new((0, 0), view_distance, None, 1, &dimension_info(), true, version)
 }
 
 fn chunk_cache_key(version: ProtocolVersion, view_distance: i32) -> ChunkPacketCacheKey {
@@ -434,6 +434,7 @@ fn chunk_packet() -> PacketRegistry {
         biome_index: 1,
         dimension_height: 256,
         dimension_min_y: 0,
+        has_sky_light: true,
     };
     PacketRegistry::ChunkDataAndUpdateLight(Box::new(
         minecraft_packets::play::chunk_data_and_update_light_packet::ChunkDataAndUpdateLightPacket::void(

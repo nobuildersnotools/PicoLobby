@@ -170,6 +170,7 @@ mod tests {
             biome_index: 1,
             dimension_height: 256,
             dimension_min_y: 0,
+            has_sky_light: true,
         })
     }
 
