@@ -10,5 +10,6 @@ pub mod lobby_visibility;
 pub mod network;
 pub mod packet_handler;
 pub mod packet_registry;
+pub mod server_address;
 mod shutdown_signal;
 pub mod start_server;

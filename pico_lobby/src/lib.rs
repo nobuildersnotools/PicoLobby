@@ -1,3 +1,4 @@
+mod banner;
 mod cli;
 mod configuration;
 mod forwarding;
@@ -93,11 +94,7 @@ pub unsafe extern "C" fn start_app(
                 .build()
                 .unwrap();
 
-            let _ = rt.block_on(server::start_server::start_server(
-                cli.config_path,
-                cli.verbose,
-                token,
-            ));
+            let _ = rt.block_on(server::start_server::start_server(&cli, token));
         }
         Err(e) => {
             e.print().expect("Failed to print error");

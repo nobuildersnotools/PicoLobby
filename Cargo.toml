@@ -55,6 +55,7 @@ tokio = { version = "1.53.1", features = ["rt", "rt-multi-thread", "macros", "io
 tokio-util = { version = "0.7.19", features = ["rt"] }
 toml = "1.1.6"
 tracing = "0.1.44"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.26.1", features = ["v4"] }
 walkdir = "2.5.0"

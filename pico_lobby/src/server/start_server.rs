@@ -1,3 +1,5 @@
+use crate::banner;
+use crate::cli::Cli;
 use crate::configuration::TaggedForwarding;
 use crate::configuration::antispam::AntispamConfig;
 use crate::configuration::boss_bar::BossBarConfig;
@@ -8,43 +10,47 @@ use crate::configuration::title::TitleConfig;
 use crate::configuration::world_config::boundaries::BoundariesConfig;
 use crate::handlers::play::fetch_minecraft_profile::resolve_npc_skin;
 use crate::server::network::Server;
+use crate::server::server_address::ServerAddress;
 use crate::server_state::{LobbyDestination, ServerState, ServerStateBuilderError};
 use minecraft_packets::login::Property;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use tokio_util::sync::CancellationToken;
 use tracing::{Level, debug, error};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-pub async fn start_server(
-    config_path: PathBuf,
-    logging_level: u8,
-    token: Option<&CancellationToken>,
-) -> ExitCode {
-    enable_logging(logging_level);
-    let Some(cfg) = load_configuration(&config_path) else {
+pub async fn start_server(cli: &Cli, token: Option<&CancellationToken>) -> ExitCode {
+    let _log_guard = enable_logging(cli);
+    let Some(cfg) = load_configuration(&cli.config_path) else {
         return ExitCode::FAILURE;
     };
 
-    let bind = cfg.bind.clone();
+    let mut bind = ServerAddress::parse(&cfg.bind).unwrap_or_default();
+    if let Some(port) = cli.port {
+        bind.set_port(port);
+    }
     let npc_skins = resolve_lobby_npc_skins(&cfg).await;
 
     match build_state(cfg, npc_skins) {
         Ok(server_state) => {
+            if !cli.skip_banner {
+                banner::display_banner();
+            }
             Server::new(&bind, server_state).run(token).await;
             ExitCode::SUCCESS
         }
         Err(err) => {
             error!("Failed to start PicoLobby: {err}");
-            ExitCode::SUCCESS
+            ExitCode::FAILURE
         }
     }
 }
 
-fn load_configuration(config_path: &PathBuf) -> Option<Config> {
+fn load_configuration(config_path: &Path) -> Option<Config> {
     let cfg = load_or_create(config_path);
     match cfg {
         Err(ConfigError::TomlDeserialize(message, ..)) => {
@@ -228,17 +234,34 @@ fn apply_core_options(
     Ok(())
 }
 
-fn enable_logging(verbose: u8) {
-    let log_level = match verbose {
+fn enable_logging(cli: &Cli) -> Option<WorkerGuard> {
+    let log_level = match cli.verbose {
         0 => Level::INFO,
         1 => Level::DEBUG,
         _ => Level::TRACE,
     };
 
-    tracing_subscriber::registry()
+    let registry = tracing_subscriber::registry()
         .with(EnvFilter::from_default_env().add_directive(log_level.into()))
-        .with(tracing_subscriber::fmt::layer().with_target(false))
-        .init();
+        .with(tracing_subscriber::fmt::layer().with_target(false));
+
+    if let Some(log_path) = &cli.log_path {
+        let file_appender = tracing_appender::rolling::daily(log_path, "picolobby.log");
+        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+
+        registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_writer(non_blocking),
+            )
+            .init();
+        Some(guard)
+    } else {
+        registry.init();
+        None
+    }
 }
 
 #[cfg(test)]

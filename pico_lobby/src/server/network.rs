@@ -15,6 +15,7 @@ use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::{
     PacketRegistry, PacketRegistryDecodeError, PacketRegistryEncodeError,
 };
+use crate::server::server_address::ServerAddress;
 use crate::server::shutdown_signal::shutdown_signal;
 use crate::server_state::{
     LobbyChatPlan, LobbyMetadataPlan, LobbyMovementPlan, LobbyNpcSpawnPlan,
@@ -61,21 +62,21 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Server {
     state: Arc<RwLock<ServerState>>,
-    listen_address: String,
+    listen_address: ServerAddress,
     connection_limiter: Arc<Semaphore>,
 }
 
 impl Server {
-    pub fn new(listen_address: &impl ToString, state: ServerState) -> Self {
+    pub fn new(listen_address: &ServerAddress, state: ServerState) -> Self {
         Self {
             state: Arc::new(RwLock::new(state)),
-            listen_address: listen_address.to_string(),
+            listen_address: listen_address.clone(),
             connection_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
     }
 
     pub async fn run(self, token: Option<&CancellationToken>) {
-        let listener = match TcpListener::bind(&self.listen_address).await {
+        let listener = match TcpListener::bind(self.listen_address.tuple()).await {
             Ok(sock) => sock,
             Err(err) => {
                 error!("Failed to bind to {}: {}", self.listen_address, err);

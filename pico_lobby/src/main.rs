@@ -1,4 +1,5 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery)]
+mod banner;
 mod cli;
 mod configuration;
 mod forwarding;
@@ -15,5 +16,5 @@ use std::process::ExitCode;
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    server::start_server::start_server(cli.config_path, cli.verbose, None).await
+    server::start_server::start_server(&cli, None).await
 }
