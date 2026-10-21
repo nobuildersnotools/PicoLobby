@@ -17,7 +17,7 @@ pub struct ClientBoundPlayerAbilitiesPacket {
 
 impl ClientBoundPlayerAbilitiesPacket {
     pub fn builder() -> PlayerAbilitiesPacketBuilder {
-        PlayerAbilitiesPacketBuilder::default()
+        PlayerAbilitiesPacketBuilder::new()
     }
 }
 
@@ -31,7 +31,6 @@ impl Default for ClientBoundPlayerAbilitiesPacket {
     }
 }
 
-#[derive(Default)]
 pub struct PlayerAbilitiesPacketBuilder {
     invulnerable: bool,
     flying: bool,
@@ -39,6 +38,12 @@ pub struct PlayerAbilitiesPacketBuilder {
     creative: bool,
     flying_speed: f32,
     field_of_view_modifier: f32,
+}
+
+impl Default for PlayerAbilitiesPacketBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PlayerAbilitiesPacketBuilder {
@@ -109,5 +114,17 @@ impl PlayerAbilitiesPacketBuilder {
             flying_speed: self.flying_speed,
             field_of_view_modifier: self.field_of_view_modifier,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_keeps_vanilla_field_of_view_modifier() {
+        let packet = ClientBoundPlayerAbilitiesPacket::builder().build();
+        assert_eq!(packet.field_of_view_modifier, 0.1);
+        assert_eq!(packet.flying_speed, 0.05);
     }
 }
