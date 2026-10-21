@@ -296,7 +296,15 @@ pub fn lobby_heavy_config_parse() -> usize {
 }
 
 fn chunk_iterator(version: ProtocolVersion, view_distance: i32) -> CircularChunkPacketIterator {
-    CircularChunkPacketIterator::new((0, 0), view_distance, None, 1, &dimension_info(), true, version)
+    CircularChunkPacketIterator::new(
+        (0, 0),
+        view_distance,
+        None,
+        1,
+        &dimension_info(),
+        true,
+        version,
+    )
 }
 
 fn chunk_cache_key(version: ProtocolVersion, view_distance: i32) -> ChunkPacketCacheKey {

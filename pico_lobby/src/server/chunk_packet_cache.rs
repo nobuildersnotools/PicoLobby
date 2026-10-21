@@ -196,7 +196,15 @@ mod tests {
     }
 
     fn iterator(protocol_version: ProtocolVersion) -> CircularChunkPacketIterator {
-        CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), true, protocol_version)
+        CircularChunkPacketIterator::new(
+            (0, 0),
+            0,
+            None,
+            1,
+            &dimension_info(),
+            true,
+            protocol_version,
+        )
     }
 
     #[test]

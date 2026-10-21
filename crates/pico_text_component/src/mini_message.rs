@@ -275,14 +275,23 @@ mod tests {
             .collect();
         assert_eq!(
             parts,
-            vec![("a", Some("red"), false), ("b", Some("red"), true), ("c", None, false)]
+            vec![
+                ("a", Some("red"), false),
+                ("b", Some("red"), true),
+                ("c", None, false)
+            ]
         );
     }
 
     #[test]
     fn unmatched_closing_tag_keeps_current_style() {
         let result = parse_mini_message("<red>a</bold>b").unwrap();
-        assert!(result.extra.iter().all(|c| c.color.as_deref() == Some("red")));
+        assert!(
+            result
+                .extra
+                .iter()
+                .all(|c| c.color.as_deref() == Some("red"))
+        );
     }
 
     #[test]

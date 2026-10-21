@@ -8,6 +8,7 @@ use pico_registries::registry_provider::DimensionInfo;
 use pico_structures::prelude::World;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use tracing::warn;
 
 #[derive(Copy, Clone)]
 enum Direction {
@@ -126,15 +127,16 @@ impl CircularChunkPacketIterator {
         // Every supported version now has its own InternalId → native block id
         // table (flat for 1.13+, block_id<<4|metadata for 1.7-1.12), derived from
         // the ViaVersion mappings, so no cross-version pivot is needed.
-        let schematic_context: Option<WorldContext> = get_block_report_id_mapping(protocol_version)
-            .ok()
-            .and_then(|report_id_mapping| {
-                world.map(|world_arc| WorldContext {
+        let schematic_context: Option<WorldContext> = world.and_then(|world_arc| {
+            get_block_report_id_mapping(protocol_version)
+                .inspect_err(|_| warn!("No block mapping for version {protocol_version}"))
+                .ok()
+                .map(|report_id_mapping| WorldContext {
                     paste_origin,
                     world: world_arc,
                     report_id_mapping,
                 })
-            });
+        });
 
         Self {
             biome_index,
@@ -270,8 +272,15 @@ mod tests {
     #[test]
     fn pre_v1_16_chunks_are_sent_without_light_update_packets() {
         for version in [ProtocolVersion::V1_8, ProtocolVersion::V1_12_2] {
-            let mut iter =
-                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), true, version);
+            let mut iter = CircularChunkPacketIterator::new(
+                (0, 0),
+                0,
+                None,
+                1,
+                &dimension_info(),
+                true,
+                version,
+            );
 
             assert!(matches!(
                 iter.next(),
@@ -287,8 +296,15 @@ mod tests {
     #[test]
     fn v1_14_and_v1_15_chunks_are_followed_by_light_updates() {
         for version in [ProtocolVersion::V1_14_4, ProtocolVersion::V1_15_2] {
-            let mut iter =
-                CircularChunkPacketIterator::new((0, 0), 0, None, 1, &dimension_info(), true, version);
+            let mut iter = CircularChunkPacketIterator::new(
+                (0, 0),
+                0,
+                None,
+                1,
+                &dimension_info(),
+                true,
+                version,
+            );
 
             assert!(matches!(
                 iter.next(),

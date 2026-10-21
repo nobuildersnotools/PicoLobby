@@ -312,9 +312,7 @@ async fn process_packet(
     }
 
     client_data
-        .enable_keep_alive_if_needed(async {
-            server_state.read().await.keep_alive_interval()
-        })
+        .enable_keep_alive_if_needed(async { server_state.read().await.keep_alive_interval() })
         .await;
 
     Ok(())
