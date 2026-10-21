@@ -9,6 +9,7 @@ use crate::server::packet_registry::PacketRegistry;
 use crate::server_state::ServerState;
 use minecraft_packets::handshaking::handshake_packet::HandshakePacket;
 use minecraft_protocol::prelude::{ProtocolVersion, State};
+use std::borrow::Cow;
 use thiserror::Error;
 
 impl PacketHandler for HandshakePacket {
@@ -72,7 +73,26 @@ fn begin_login(
             client_state.protocol_version()
         )));
     }
-    let forwarding_result = check_bungee_cord(server_state, hostname);
+    let hostname = if let Some(floodgate) = server_state.floodgate() {
+        let (clean_hostname, floodgate_data) = floodgate
+            .parse_hostname(hostname)
+            .map_err(|error| PacketHandlerError::invalid_state(&error.to_string()))?;
+
+        if let Some(data) = floodgate_data {
+            // The payload is authenticated with the shared Floodgate key, so it
+            // stands in for proxy forwarding.
+            let (username, uuid) = floodgate
+                .game_profile(&data)
+                .map_err(|error| PacketHandlerError::invalid_state(&error.to_string()))?;
+            client_state.set_game_profile(GameProfile::new(&username, uuid, None));
+            return Ok(());
+        }
+        Cow::Owned(clean_hostname)
+    } else {
+        Cow::Borrowed(hostname)
+    };
+
+    let forwarding_result = check_bungee_cord(server_state, &hostname);
     match forwarding_result {
         LegacyForwardingResult::Invalid => {
             client_state.kick(PROXY_REQUIRED_KICK_MESSAGE);
@@ -243,6 +263,66 @@ mod tests {
 
         // Then
         assert_eq!(client_state.state(), State::Login);
+    }
+
+    fn floodgate_handshake(key: [u8; 16]) -> HandshakePacket {
+        let payload = crate::floodgate::tests::encrypted_hostname(
+            key,
+            &crate::floodgate::tests::standard_data(),
+        );
+        HandshakePacket {
+            protocol: VarInt::new(578),
+            hostname: format!("localhost\x00{payload}"),
+            next_state: VarInt::new(2),
+            port: 25565,
+        }
+    }
+
+    #[test]
+    fn floodgate_payload_sets_profile_and_replaces_proxy_forwarding() {
+        let key = [3u8; 16];
+        let mut builder = ServerState::builder();
+        builder.enable_legacy_forwarding();
+        builder.floodgate(crate::floodgate::tests::settings(key));
+        let server_state = builder.build().unwrap();
+        let mut client_state = ClientState::default();
+
+        floodgate_handshake(key)
+            .handle(&mut client_state, &server_state)
+            .unwrap();
+
+        let profile = client_state.game_profile().unwrap();
+        assert_eq!(profile.username(), ".Player");
+        assert_eq!(client_state.state(), State::Login);
+        assert!(client_state.should_kick().is_none());
+    }
+
+    #[test]
+    fn floodgate_payload_is_ignored_when_floodgate_is_disabled() {
+        // Even a payload sealed with the all-zero key must not be trusted.
+        let mut client_state = ClientState::default();
+
+        let result = floodgate_handshake([0u8; 16]).handle(&mut client_state, &bungee_cord());
+
+        assert!(result.is_err());
+        assert!(client_state.game_profile().is_none());
+        assert_eq!(
+            client_state.should_kick(),
+            Some(PROXY_REQUIRED_KICK_MESSAGE.to_string())
+        );
+    }
+
+    #[test]
+    fn floodgate_payload_with_wrong_key_is_rejected() {
+        let mut builder = ServerState::builder();
+        builder.floodgate(crate::floodgate::tests::settings([3u8; 16]));
+        let server_state = builder.build().unwrap();
+        let mut client_state = ClientState::default();
+
+        let result = floodgate_handshake([4u8; 16]).handle(&mut client_state, &server_state);
+
+        assert!(result.is_err());
+        assert!(client_state.game_profile().is_none());
     }
 
     #[test]

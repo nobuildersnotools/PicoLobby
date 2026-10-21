@@ -21,17 +21,40 @@ impl PacketHandler for LoginStartPacket {
         server_state: &ServerState,
     ) -> Result<Batch<PacketRegistry>, PacketHandlerError> {
         let mut batch = Batch::new();
-        if server_state.is_modern_forwarding() {
+        // A complete profile at this point was resolved from authenticated
+        // Floodgate data during the handshake, which replaces proxy forwarding.
+        let has_floodgate_profile = client_state
+            .game_profile()
+            .is_some_and(|profile| !profile.is_anonymous());
+        if server_state.is_modern_forwarding() && !has_floodgate_profile {
             if client_state.protocol_version().is_modern() {
                 login_start_velocity(&mut batch, client_state);
             } else {
                 client_state.kick(CLIENT_MODERN_FORWARDING_NOT_SUPPORTED_KICK_MESSAGE);
             }
         } else {
-            let game_profile: GameProfile = self.into();
+            let game_profile = login_game_profile(client_state.game_profile(), self);
             fire_login_success(&mut batch, client_state, server_state, game_profile)?;
         }
         Ok(batch)
+    }
+}
+
+/// Combines the profile resolved during the handshake (if any) with Login Start.
+fn login_game_profile(
+    handshake_profile: Option<GameProfile>,
+    packet: &LoginStartPacket,
+) -> GameProfile {
+    let login_profile: GameProfile = packet.into();
+    match handshake_profile {
+        // Floodgate already provided the full identity.
+        Some(profile) if !profile.is_anonymous() => profile,
+        // Legacy forwarding provided the UUID and textures; the name comes from Login Start.
+        Some(mut profile) => {
+            profile.set_name(&login_profile.username());
+            profile
+        }
+        None => login_profile,
     }
 }
 
@@ -81,7 +104,7 @@ pub fn fire_login_success(
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use minecraft_protocol::prelude::{ProtocolVersion, State};
+    use minecraft_protocol::prelude::{ProtocolVersion, State, Uuid};
 
     fn vanilla() -> ServerState {
         ServerState::builder().build().unwrap()
@@ -103,6 +126,32 @@ mod tests {
 
     fn packet() -> LoginStartPacket {
         LoginStartPacket::default()
+    }
+
+    #[test]
+    fn floodgate_profile_skips_velocity_query_and_is_kept() {
+        let server_state = velocity();
+        let mut client_state = client(ProtocolVersion::V1_21_4);
+        let uuid = Uuid::from_u64_pair(0, 123);
+        client_state.set_game_profile(GameProfile::new(".Player", uuid, None));
+
+        packet().handle(&mut client_state, &server_state).unwrap();
+
+        assert_eq!(client_state.get_velocity_login_message_id(), -1);
+        let profile = client_state.game_profile().unwrap();
+        assert_eq!(profile.username(), ".Player");
+        assert_eq!(profile.uuid(), uuid);
+    }
+
+    #[test]
+    fn legacy_forwarded_uuid_is_kept_with_login_start_name() {
+        let forwarded_uuid = Uuid::from_u64_pair(7, 7);
+        let handshake_profile = Some(GameProfile::anonymous(forwarded_uuid, None));
+
+        let profile = login_game_profile(handshake_profile, &packet());
+
+        assert_eq!(profile.uuid(), forwarded_uuid);
+        assert_eq!(profile.username(), GameProfile::from(&packet()).username());
     }
 
     // modern forwarding

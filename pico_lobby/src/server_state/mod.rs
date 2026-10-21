@@ -6,6 +6,7 @@ use crate::configuration::lobby::{
     LobbyNpcConfig, PrivateMessagesConfig, SelectorItemConfig, VisibilityToggleConfig,
 };
 use crate::configuration::scoreboard::ScoreboardConfig;
+use crate::floodgate::FloodgateSettings;
 use crate::server::chunk_packet_cache::ChunkPacketCache;
 use crate::server::client_state::ClientState;
 use crate::server::game_mode::GameMode;
@@ -275,6 +276,7 @@ impl From<PrivateMessagesConfig> for PrivateMessageSettings {
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ServerState {
+    floodgate: Option<FloodgateSettings>,
     forwarding_mode: ForwardingMode,
     spawn_dimension: Dimension,
     motd: String,
@@ -326,6 +328,11 @@ impl ServerState {
     /// Start building a new `ServerState`.
     pub fn builder() -> ServerStateBuilder {
         ServerStateBuilder::default()
+    }
+
+    /// Floodgate settings, when Floodgate support is enabled.
+    pub const fn floodgate(&self) -> Option<&FloodgateSettings> {
+        self.floodgate.as_ref()
     }
 
     pub const fn is_legacy_forwarding(&self) -> bool {
@@ -942,6 +949,7 @@ impl ServerState {
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ServerStateBuilder {
+    floodgate: Option<FloodgateSettings>,
     forwarding_mode: ForwardingMode,
     dimension: Option<Dimension>,
     time_world: i64,
@@ -987,6 +995,8 @@ pub struct ServerStateBuilder {
 
 #[derive(Debug, Error)]
 pub enum ServerStateBuilderError {
+    #[error("Floodgate configuration error: {0}")]
+    Floodgate(String),
     #[error(transparent)]
     SchematicLoadingFailed(#[from] SchematicError),
     #[error(transparent)]
@@ -1042,6 +1052,11 @@ pub enum ServerStateBuilderError {
 }
 
 impl ServerStateBuilder {
+    pub fn floodgate(&mut self, floodgate: FloodgateSettings) -> &mut Self {
+        self.floodgate = Some(floodgate);
+        self
+    }
+
     pub fn enable_legacy_forwarding(&mut self) -> &mut Self {
         self.forwarding_mode = ForwardingMode::Legacy;
         self
@@ -1489,6 +1504,7 @@ impl ServerStateBuilder {
         }
 
         Ok(ServerState {
+            floodgate: self.floodgate,
             forwarding_mode: self.forwarding_mode,
             spawn_dimension: self.dimension.unwrap_or_default(),
             motd: parse_config_template(&self.description_text)?,

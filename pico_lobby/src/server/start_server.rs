@@ -4,10 +4,12 @@ use crate::configuration::TaggedForwarding;
 use crate::configuration::antispam::AntispamConfig;
 use crate::configuration::boss_bar::BossBarConfig;
 use crate::configuration::config::{Config, ConfigError, load_or_create};
+use crate::configuration::floodgate::FloodgateConfig;
 use crate::configuration::lobby::LobbyConfig;
 use crate::configuration::tab_list::TabListMode;
 use crate::configuration::title::TitleConfig;
 use crate::configuration::world_config::boundaries::BoundariesConfig;
+use crate::floodgate::FloodgateSettings;
 use crate::handlers::play::fetch_minecraft_profile::resolve_npc_skin;
 use crate::server::network::Server;
 use crate::server::server_address::ServerAddress;
@@ -97,6 +99,11 @@ fn build_state(
 
     apply_world_and_visual_options(&mut server_state_builder, &cfg, lobby_enabled)?;
     apply_core_options(&mut server_state_builder, &cfg)?;
+    if let FloodgateConfig::Enabled(ref config) = cfg.floodgate {
+        let floodgate = FloodgateSettings::from_config(config)
+            .map_err(|error| ServerStateBuilderError::Floodgate(error.to_string()))?;
+        server_state_builder.floodgate(floodgate);
+    }
     apply_forwarding(&mut server_state_builder, cfg.forwarding.into());
 
     if lobby_enabled {
