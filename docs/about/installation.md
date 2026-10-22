@@ -127,6 +127,9 @@ If you are unsure whether it'll work on your system, try it. Most hosting provid
 > [!NOTE]
 > Since the wrapper uses glibc builds of PicoLimbo, Alpine Linux is **not supported** by the wrapper.
 
+> [!IMPORTANT]
+> The Java wrapper requires **Java 25 or newer**, whether it runs standalone or as a Velocity (4.x) or BungeeCord plugin.
+
 ### Installation on Proxies
 
 Simply drag the jar file into your proxy's `plugins` folder and start the proxy. The plugin will create a configuration file at `plugins/pico_limbo_java_wrapper/server.toml`. Installation is identical for both BungeeCord and Velocity.
