@@ -9,6 +9,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::info;
 
+/// Minimum interval between two handled hotbar item uses (visibility toggle,
+/// server selector). Each use can rebuild spawn packets for every online
+/// player or open a menu that leads to a proxy connect request.
+pub const USE_ITEM_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Throttling state for crouch (entity metadata) broadcasts.
+#[derive(Default)]
+struct MetadataBroadcastState {
+    last_at: Option<Instant>,
+    /// A change was throttled and still has to be broadcast.
+    deferred: bool,
+}
+
 #[derive(PartialEq, Eq)]
 pub enum KeepAliveStatus {
     Disabled,
@@ -38,6 +51,8 @@ impl Default for ClientState {
             pending_lobby_swing_plan: None,
             last_movement_broadcast_at: None,
             last_swing_broadcast_at: None,
+            metadata_broadcast: MetadataBroadcastState::default(),
+            last_use_item_at: None,
             position: (0.0, 0.0, 0.0),
             rotation: (0.0, 0.0),
             is_flight_allowed: false,
@@ -71,6 +86,8 @@ pub struct ClientState {
     pending_lobby_swing_plan: Option<LobbySwingPlan>,
     last_movement_broadcast_at: Option<Instant>,
     last_swing_broadcast_at: Option<Instant>,
+    metadata_broadcast: MetadataBroadcastState,
+    last_use_item_at: Option<Instant>,
     position: (f64, f64, f64),
     rotation: (f32, f32),
     is_flight_allowed: bool,
@@ -310,6 +327,39 @@ impl ClientState {
             return false;
         }
         self.last_swing_broadcast_at = Some(now);
+        true
+    }
+
+    pub fn check_metadata_broadcast_rate_limit(&mut self, min_interval: Duration) -> bool {
+        let now = Instant::now();
+        if let Some(last) = self.metadata_broadcast.last_at
+            && now.duration_since(last) < min_interval
+        {
+            return false;
+        }
+        self.metadata_broadcast.last_at = Some(now);
+        true
+    }
+
+    /// Whether a metadata change was throttled and still has to be broadcast.
+    pub const fn metadata_broadcast_deferred(&self) -> bool {
+        self.metadata_broadcast.deferred
+    }
+
+    pub const fn set_metadata_broadcast_deferred(&mut self, deferred: bool) {
+        self.metadata_broadcast.deferred = deferred;
+    }
+
+    /// Returns `true` if a hotbar item use may be handled now, recording the
+    /// time. See [`USE_ITEM_MIN_INTERVAL`].
+    pub fn check_use_item_rate_limit(&mut self) -> bool {
+        let now = Instant::now();
+        if let Some(last) = self.last_use_item_at
+            && now.duration_since(last) < USE_ITEM_MIN_INTERVAL
+        {
+            return false;
+        }
+        self.last_use_item_at = Some(now);
         true
     }
 

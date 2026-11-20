@@ -22,6 +22,11 @@ pub fn handle_visibility_toggle(
         return None;
     }
 
+    // Still claim the use when throttled so it does not fall through to the selector.
+    if !client_state.check_use_item_rate_limit() {
+        return Some(Batch::new());
+    }
+
     let new_visible = client_state.toggle_players_visible();
     server_state.update_lobby_players_visible(client_state);
     let version = client_state.protocol_version();
@@ -73,6 +78,7 @@ pub fn handle_visibility_toggle(
 mod tests {
     use super::*;
     use crate::configuration::lobby::VisibilityToggleConfig;
+    use crate::server::client_state::USE_ITEM_MIN_INTERVAL;
     use crate::server::game_profile::GameProfile;
     use crate::server_state::{LobbyDestination, ServerState};
     use minecraft_protocol::prelude::{ProtocolVersion, Uuid};
@@ -137,9 +143,27 @@ mod tests {
         assert!(batch.is_some());
         assert!(!cs.players_visible(), "flag must be flipped to false");
 
+        std::thread::sleep(USE_ITEM_MIN_INTERVAL);
         let batch2 = handle_visibility_toggle(&mut cs, &server);
         assert!(batch2.is_some());
         assert!(cs.players_visible(), "flag must flip back to true");
+    }
+
+    #[test]
+    fn rapid_toggles_are_rate_limited() {
+        // Each "show" builds spawn packets for every online player, so spam must
+        // not be able to repeat it faster than the use-item interval.
+        let server = server_with_toggle(8);
+        let mut cs = client(8);
+
+        assert!(handle_visibility_toggle(&mut cs, &server).is_some());
+        assert!(!cs.players_visible());
+
+        let batch = handle_visibility_toggle(&mut cs, &server);
+
+        assert!(batch.is_some(), "the slot is still handled, not passed on");
+        assert!(batch.unwrap().into_vec().is_empty());
+        assert!(!cs.players_visible(), "second toggle must be ignored");
     }
 
     #[test]

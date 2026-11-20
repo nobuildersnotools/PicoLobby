@@ -590,6 +590,20 @@ impl LobbyState {
         })
     }
 
+    /// Plans a broadcast of the entity's current crouch state without changing it.
+    pub fn plan_metadata_broadcast(&self, entity_id: EntityId) -> Option<LobbyMetadataPlan> {
+        let session_id = *self.entity_to_session.get(&entity_id)?;
+        let uuid = self.session_to_uuid.get(&session_id)?;
+        let session = self.sessions_by_uuid.get(uuid)?;
+        let recipients = self.plan_recipients(Some(session.session_id));
+        Some(LobbyMetadataPlan {
+            session_id: session.session_id,
+            entity_id,
+            crouching: session.crouching,
+            recipients,
+        })
+    }
+
     pub fn plan_swing_broadcast(&self, entity_id: EntityId) -> Option<LobbySwingPlan> {
         let session_id = *self.entity_to_session.get(&entity_id)?;
         let uuid = self.session_to_uuid.get(&session_id)?;

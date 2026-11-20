@@ -1,4 +1,5 @@
 use crate::handlers::configuration::send_message;
+use crate::handlers::play::player_command::flush_deferred_crouch_broadcast;
 use crate::server::batch::Batch;
 use crate::server::client_state::ClientState;
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
@@ -12,6 +13,10 @@ const FALL_SPEED: f64 = 3.8855;
 const MOVEMENT_BROADCAST_MIN_INTERVAL: Duration = Duration::from_millis(50);
 const MIN_POSITION_DELTA_SQUARED: f64 = 0.0001;
 const MIN_ROTATION_DELTA: f32 = 1.0;
+/// Vanilla's world-border coordinate limits; no lobby is anywhere near them.
+const MAX_HORIZONTAL_COORDINATE: f64 = 3.0e7;
+const MAX_VERTICAL_COORDINATE: f64 = 2.0e7;
+const INVALID_MOVEMENT_KICK_MESSAGE: &str = "Invalid move player packet received";
 
 impl PacketHandler for SetPlayerPositionAndRotationPacket {
     fn handle(
@@ -35,6 +40,13 @@ pub fn teleport_player_to_spawn_out_of_bounds(
     rotation: Option<(f32, f32)>,
 ) -> Result<Batch<PacketRegistry>, PacketHandlerError> {
     let mut batch = Batch::new();
+    // Positions are relayed to every observer, so reject values a legitimate
+    // client never sends (as vanilla does) before touching any state.
+    if !is_valid_movement(position, rotation) {
+        client_state.kick(INVALID_MOVEMENT_KICK_MESSAGE);
+        return Ok(batch);
+    }
+    flush_deferred_crouch_broadcast(client_state, server_state);
     let previous_position = client_state.get_y_position();
     let old_position = client_state.position();
     let old_rotation = client_state.rotation();
@@ -94,6 +106,18 @@ pub fn teleport_player_to_spawn_out_of_bounds(
         client_state.set_pending_movement_plan(plan);
     }
     Ok(batch)
+}
+
+fn is_valid_movement(position: (f64, f64, f64), rotation: Option<(f32, f32)>) -> bool {
+    let (x, y, z) = position;
+    let position_valid = x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() <= MAX_HORIZONTAL_COORDINATE
+        && z.abs() <= MAX_HORIZONTAL_COORDINATE
+        && y.abs() <= MAX_VERTICAL_COORDINATE;
+    let rotation_valid = rotation.is_none_or(|(yaw, pitch)| yaw.is_finite() && pitch.is_finite());
+    position_valid && rotation_valid
 }
 
 fn should_broadcast_movement(
@@ -294,5 +318,93 @@ mod tests {
                 i + 3
             );
         }
+    }
+
+    fn lobby_client(server_state: &ServerState) -> ClientState {
+        let mut cs = client_state();
+        cs.set_game_profile(crate::server::game_profile::GameProfile::new(
+            "Steve",
+            minecraft_protocol::prelude::Uuid::from_u128(1),
+            None,
+        ));
+        cs.set_position((0.0, 64.0, 0.0));
+        server_state.register_lobby_session(&mut cs).unwrap();
+        cs
+    }
+
+    fn lobby_server_state() -> ServerState {
+        let mut builder = ServerState::builder();
+        builder.set_lobby_enabled(true);
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn invalid_positions_are_rejected_and_never_broadcast() {
+        // These would otherwise be relayed to every observer (NaN entities,
+        // overflowing deltas, or players far outside any world).
+        let positions = [
+            (f64::NAN, 64.0, 0.0),
+            (0.0, f64::NAN, 0.0),
+            (0.0, 64.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 64.0, 0.0),
+            (1.0e300, 64.0, 0.0),
+            (0.0, 64.0, -3.1e7),
+            (0.0, 2.1e7, 0.0),
+        ];
+        for position in positions {
+            let server_state = lobby_server_state();
+            let mut cs = lobby_client(&server_state);
+
+            teleport_player_to_spawn_out_of_bounds(
+                &mut cs,
+                &server_state,
+                position,
+                Some((90.0, 0.0)),
+            )
+            .unwrap();
+
+            assert!(
+                cs.take_pending_movement_plan().is_none(),
+                "{position:?} was broadcast"
+            );
+            assert!(cs.should_kick().is_some(), "{position:?} was accepted");
+            assert_eq!(cs.position(), (0.0, 64.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn invalid_rotations_are_rejected() {
+        for rotation in [(f32::NAN, 0.0), (0.0, f32::INFINITY)] {
+            let server_state = lobby_server_state();
+            let mut cs = lobby_client(&server_state);
+
+            teleport_player_to_spawn_out_of_bounds(
+                &mut cs,
+                &server_state,
+                (1.0, 64.0, 1.0),
+                Some(rotation),
+            )
+            .unwrap();
+
+            assert!(cs.take_pending_movement_plan().is_none());
+            assert!(cs.should_kick().is_some(), "{rotation:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn valid_movement_is_still_broadcast() {
+        let server_state = lobby_server_state();
+        let mut cs = lobby_client(&server_state);
+
+        teleport_player_to_spawn_out_of_bounds(
+            &mut cs,
+            &server_state,
+            (1.0, 64.0, 1.0),
+            Some((90.0, 0.0)),
+        )
+        .unwrap();
+
+        assert!(cs.take_pending_movement_plan().is_some());
+        assert!(cs.should_kick().is_none());
     }
 }

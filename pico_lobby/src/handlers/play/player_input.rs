@@ -1,3 +1,4 @@
+use crate::handlers::play::player_command::handle_crouch_change;
 use crate::server::batch::Batch;
 use crate::server::client_state::ClientState;
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
@@ -15,12 +16,7 @@ impl PacketHandler for PlayerInputPacket {
             return Ok(Batch::new());
         };
 
-        if let Some(plan) =
-            server_state.update_lobby_crouching_with_metadata_plan(client_state, shift)
-        {
-            client_state.set_pending_metadata_plan(plan);
-        }
-
+        handle_crouch_change(client_state, server_state, shift);
         Ok(Batch::new())
     }
 }

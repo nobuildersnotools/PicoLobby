@@ -787,6 +787,18 @@ impl ServerState {
             .update_crouching_with_metadata_plan(EntityId::new(client_state.entity_id()), crouching)
     }
 
+    pub fn plan_lobby_metadata_broadcast(
+        &self,
+        client_state: &ClientState,
+    ) -> Option<LobbyMetadataPlan> {
+        if !self.lobby_enabled {
+            return None;
+        }
+
+        self.lobby_state()
+            .plan_metadata_broadcast(EntityId::new(client_state.entity_id()))
+    }
+
     pub fn plan_lobby_swing_broadcast(&self, client_state: &ClientState) -> Option<LobbySwingPlan> {
         if !self.lobby_enabled {
             return None;
