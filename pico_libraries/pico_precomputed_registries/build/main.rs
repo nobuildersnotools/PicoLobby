@@ -340,37 +340,37 @@ fn generated_data_root() -> anyhow::Result<PathBuf> {
     Ok(manifest_dir.join("../../data/generated"))
 }
 
-/// Reads `data/generated/{version}/reports/registries.json` and returns the
-/// `minecraft:item` entries as `(identifier_without_namespace, protocol_id)`.
+/// Reads the item protocol IDs for `version` from
+/// `data/generated/{version}/reports/registries.json`, or from `items.json` for
+/// versions before 1.14 whose data generator has no registries report.
+/// Returns `(identifier, protocol_id)` pairs, or nothing if neither report exists.
 fn read_item_registry(
     generated_root: &Path,
     version: ProtocolVersion,
 ) -> anyhow::Result<Vec<(String, i32)>> {
-    let path = generated_root
-        .join(format!("{version:?}"))
-        .join("reports/registries.json");
+    let reports = generated_root.join(format!("{version:?}")).join("reports");
 
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
+    let registries_path = reports.join("registries.json");
+    let items_path = reports.join("items.json");
+    let entries = if registries_path.exists() {
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&registries_path)?)?;
+        json.get("minecraft:item")
+            .and_then(|r| r.get("entries"))
+            .cloned()
+    } else if items_path.exists() {
+        Some(serde_json::from_str(&fs::read_to_string(&items_path)?)?)
+    } else {
+        None
+    };
 
-    let content = fs::read_to_string(&path)?;
-    let json: serde_json::Value = serde_json::from_str(&content)?;
-
-    let entries = json
-        .get("minecraft:item")
-        .and_then(|r| r.get("entries"))
-        .and_then(|e| e.as_object());
-
-    let Some(entries) = entries else {
+    let Some(serde_json::Value::Object(entries)) = entries else {
         return Ok(Vec::new());
     };
 
     let mut result = Vec::new();
     for (identifier, data) in entries {
         if let Some(id) = data.get("protocol_id").and_then(serde_json::Value::as_i64) {
-            #[allow(clippy::cast_possible_truncation)]
-            result.push((identifier.clone(), id as i32));
+            result.push((identifier, i32::try_from(id)?));
         }
     }
     Ok(result)
@@ -378,18 +378,21 @@ fn read_item_registry(
 
 /// Emits a flat `phf::Map` keyed by `"VersionKey|minecraft:identifier"` → `i32`.
 ///
-/// Only versions that have their own `reports/registries.json` are included as
-/// source keys; callers map other versions to one of these buckets at runtime.
+/// Only versions that have their own item report are included as source keys;
+/// `ITEM_ID_VERSIONS` lists them, newest first, so callers can map any other
+/// version to the nearest older table.
 fn build_item_id_map(w: &mut impl Write) -> anyhow::Result<()> {
     let generated_root = generated_data_root()?;
 
     // Collect all (key, value_string) pairs first so they outlive the map builder.
     let mut all_entries: Vec<(String, String)> = Vec::new();
+    let mut versions_with_items: Vec<ProtocolVersion> = Vec::new();
     for version in ProtocolVersion::ALL_VERSION {
         let items = read_item_registry(&generated_root, *version)?;
         if items.is_empty() {
             continue;
         }
+        versions_with_items.push(*version);
         let vk = ver_key(*version);
         for (identifier, protocol_id) in items {
             all_entries.push((format!("{vk}|{identifier}"), protocol_id.to_string()));
@@ -406,6 +409,19 @@ fn build_item_id_map(w: &mut impl Write) -> anyhow::Result<()> {
         w,
         "// {count} item-version entries\npub static ITEM_IDS: phf::Map<&'static str, i32> = \n{};\n",
         map.build()
+    )?;
+
+    versions_with_items.sort_by(|a, b| b.cmp(a));
+    writeln!(
+        w,
+        "pub static ITEM_ID_VERSIONS: &[protocol_version::protocol_version::ProtocolVersion] = &[{}];\n",
+        versions_with_items
+            .iter()
+            .map(|version| format!(
+                "protocol_version::protocol_version::ProtocolVersion::{version:?}"
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
     )?;
     Ok(())
 }
