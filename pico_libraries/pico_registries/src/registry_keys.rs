@@ -11,6 +11,10 @@ pub enum RegistryKeys {
     Root,
     #[registry(id = "minecraft:banner_pattern", min_version = V26_1, is_mandatory = true)]
     BannerPattern,
+    /// Not datapack driven, so never sent as Registry Data. Mapped so that block
+    /// tags can be sent; entries come from the generated registries report.
+    #[registry(id = "minecraft:block", min_version = V26_2, is_mandatory = true)]
+    Block,
     #[registry(id = "minecraft:block_transformer", min_version = V26_3, is_mandatory = true)]
     BlockTransformer,
     #[registry(id = "minecraft:decorated_pot_pattern", min_version = V26_3, is_mandatory = true)]
@@ -61,6 +65,16 @@ pub enum RegistryKeys {
     ZombieNautilusVariant,
     #[registry(custom)]
     Custom(Identifier),
+}
+
+impl RegistryKeys {
+    /// Registries that are mapped only to carry tags. Their entries have no NBT
+    /// payload and they must not be sent as Registry Data: clients that do not
+    /// expect them to be synced can fail on it (Geyser throws on `minecraft:block`).
+    #[must_use]
+    pub const fn is_tag_only(&self) -> bool {
+        matches!(self, Self::Block)
+    }
 }
 
 impl Display for RegistryKeys {

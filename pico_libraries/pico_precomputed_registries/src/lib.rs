@@ -257,4 +257,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn block_tags_are_sent_without_block_registry_data() {
+        // Ladder and vine protocol IDs from each version's blocks report.
+        for (version, ladder, vine) in [
+            (ProtocolVersion::V26_2, 221, 366),
+            (ProtocolVersion::V26_3, 266, 416),
+        ] {
+            let provider = PrecomputedRegistries::new(version);
+            let tagged = provider.get_tagged_registries().unwrap();
+            let block = tagged
+                .iter()
+                .find(|registry| registry.registry_id.to_string() == "minecraft:block")
+                .unwrap_or_else(|| panic!("{version:?} should send block tags"));
+            let climbable = block
+                .tags
+                .iter()
+                .find(|tag| tag.identifier.to_string() == "minecraft:climbable")
+                .expect("climbable tag should be present");
+            assert!(climbable.ids.contains(&ladder) && climbable.ids.contains(&vine));
+
+            assert!(
+                provider
+                    .get_registry_data_v1_20_5()
+                    .unwrap()
+                    .iter()
+                    .all(|(registry_id, _)| registry_id.to_string() != "minecraft:block"),
+                "{version:?} must not send minecraft:block as Registry Data"
+            );
+        }
+    }
 }

@@ -33,7 +33,11 @@ pub fn get_registry_data_v1_20_5(
 
     Ok(registries
         .iter()
+        .filter(|registry_keys| !registry_keys.is_tag_only())
         .filter_map(|registry_keys| registry_manager.try_get(registry_keys))
+        // An empty Registry Data packet carries no information, and clients that
+        // do not expect the registry to be synced can fail hard on it.
+        .filter(|registry| registry.has_entries())
         .map(|registry| {
             let registry_id = registry.get_registry_key().get_value().clone();
             let registry_entries = registry

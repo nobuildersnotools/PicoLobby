@@ -95,6 +95,12 @@ impl RegistryManagerBuilder {
         let mut registries = HashMap::new();
         for key in self.registry_keys {
             let id = key.id().to_string();
+            if key.is_tag_only() {
+                let registry =
+                    Registry::from_report_and_nbt_tags(&key, resource_path, tags.remove(&id))?;
+                registries.insert(key, registry);
+                continue;
+            }
             let Some(data) = data.swap_remove(&id) else {
                 if key.is_mandatory() {
                     return Err(crate::Error::UnknownRegistry);

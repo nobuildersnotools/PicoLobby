@@ -69,22 +69,7 @@ impl Registry {
                 RegistryEntry::new(value, Some(element), entry_key, id),
             );
         }
-        let mut tags = HashMap::new();
-        if let Some(tag_data) = tag_data {
-            for tag in tag_data.value {
-                let values = tag
-                    .ids
-                    .iter()
-                    .map(|id| {
-                        identifiers
-                            .get(id)
-                            .cloned()
-                            .ok_or(crate::Error::UnknownRegistryEntry)
-                    })
-                    .collect::<crate::Result<Vec<_>>>()?;
-                tags.insert(tag.identifier, Tag::new(values));
-            }
-        }
+        let tags = tags_from_nbt(tag_data, &identifiers)?;
         Ok(Self { entries, key, tags })
     }
 
@@ -112,6 +97,33 @@ impl Registry {
         let tags = Self::load_tags(registry_keys, resource_path)?;
         let key = RegistryKey::of_registry(registry_keys.id());
         Ok(Self { entries, key, tags })
+    }
+
+    /// Builds a tag-only registry from the generated registries report and the
+    /// tags captured in `tags.nbt`, whose IDs are already protocol IDs.
+    ///
+    /// # Errors
+    /// Returns an error if the report is missing the registry or a tag refers to
+    /// an unknown protocol ID.
+    pub(super) fn from_report_and_nbt_tags(
+        registry_keys: &RegistryKeys,
+        resource_path: &Path,
+        tag_data: Option<NbtTagData>,
+    ) -> crate::Result<Self> {
+        let entries = Self::load_report_entries(registry_keys, &resource_path.join("data"))?;
+        let identifiers: HashMap<u32, Identifier> = entries
+            .iter()
+            .map(|(identifier, entry)| (entry.get_protocol_id(), identifier.clone()))
+            .collect();
+        let tags = tags_from_nbt(tag_data, &identifiers)?;
+        let key = RegistryKey::of_registry(registry_keys.id());
+        Ok(Self { entries, key, tags })
+    }
+
+    /// Whether this registry holds any entry.
+    #[must_use]
+    pub fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
     }
 
     #[must_use]
@@ -260,4 +272,28 @@ fn file_stem_error() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "failed to convert file stem to string",
     )
+}
+
+/// Resolves the protocol IDs of `tags.nbt` entries back to identifiers.
+fn tags_from_nbt(
+    tag_data: Option<NbtTagData>,
+    identifiers: &HashMap<u32, Identifier>,
+) -> crate::Result<HashMap<Identifier, Tag>> {
+    let mut tags = HashMap::new();
+    if let Some(tag_data) = tag_data {
+        for tag in tag_data.value {
+            let values = tag
+                .ids
+                .iter()
+                .map(|id| {
+                    identifiers
+                        .get(id)
+                        .cloned()
+                        .ok_or(crate::Error::UnknownRegistryEntry)
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            tags.insert(tag.identifier, Tag::new(values));
+        }
+    }
+    Ok(tags)
 }
