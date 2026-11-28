@@ -1,4 +1,5 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use minecraft_protocol::prelude::ProtocolVersion;
 use pico_lobby_lib::bench_support::{
     BenchProtocol, HotChunkCache, LobbyMovementPlanFixture, PROTOCOLS, VIEW_DISTANCES,
     chunk_cache_cold, collect_chunk_packets, component_json, component_legacy, component_nbt,
@@ -6,6 +7,10 @@ use pico_lobby_lib::bench_support::{
     encode_chunk_packets, encode_representative_packets, escape_minimessage, format_lobby_chat,
     lobby_heavy_config_parse, movement_visibility_allocating, movement_visibility_inline,
     nbt_from_slice, nbt_to_bytes, private_message_packets,
+};
+use pico_lobby_lib::bench_support::{
+    component_nbt_encode, configuration_login_acknowledged_v1_20_2, configuration_registry_packets,
+    join_play_packets, selector_menu_open, status_response,
 };
 use std::hint::black_box;
 use tokio::runtime::Runtime;
@@ -124,6 +129,39 @@ fn bench_chat_text(c: &mut Criterion) {
     group.bench_function("component_legacy", |b| {
         b.iter(|| black_box(component_legacy()));
     });
+    group.bench_function("component_nbt_encode", |b| {
+        b.iter(|| black_box(component_nbt_encode()));
+    });
+    group.finish();
+}
+
+fn bench_join_config(c: &mut Criterion) {
+    let mut group = c.benchmark_group("join_config");
+    for (label, version) in [
+        ("v26_3", ProtocolVersion::V26_3),
+        ("v1_21", ProtocolVersion::V1_21),
+    ] {
+        group.bench_function(format!("registry_and_tags/{label}"), |b| {
+            b.iter(|| black_box(configuration_registry_packets(black_box(version))));
+        });
+    }
+    group.bench_function("login_acknowledged/v1_20_2", |b| {
+        b.iter(|| black_box(configuration_login_acknowledged_v1_20_2()));
+    });
+    for (label, version) in [
+        ("v26_3", ProtocolVersion::V26_3),
+        ("v1_8", ProtocolVersion::V1_8),
+    ] {
+        group.bench_function(format!("play_join/{label}"), |b| {
+            b.iter(|| black_box(join_play_packets(black_box(version))));
+        });
+        group.bench_function(format!("status_response/{label}"), |b| {
+            b.iter(|| black_box(status_response(black_box(version))));
+        });
+        group.bench_function(format!("selector_menu_open/{label}"), |b| {
+            b.iter(|| black_box(selector_menu_open(black_box(version))));
+        });
+    }
     group.finish();
 }
 
@@ -153,6 +191,7 @@ criterion_group!(
     bench_lobby_visibility,
     bench_packet_codec,
     bench_chat_text,
-    bench_nbt_config
+    bench_nbt_config,
+    bench_join_config
 );
 criterion_main!(benches);

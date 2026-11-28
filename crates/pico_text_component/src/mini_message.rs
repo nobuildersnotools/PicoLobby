@@ -128,6 +128,18 @@ fn push_text(flat: &mut Vec<Component>, text: &str, style: Style) {
     });
 }
 
+/// Whether `next` would have been merged into `last` by the parser: same
+/// style and `last` has no children.
+pub(crate) fn same_style(last: &Component, next: &Component) -> bool {
+    last.color == next.color
+        && last.bold == next.bold
+        && last.italic == next.italic
+        && last.underlined == next.underlined
+        && last.strikethrough == next.strikethrough
+        && last.obfuscated == next.obfuscated
+        && last.extra.is_empty()
+}
+
 pub fn parse_mini_message(input: &str) -> Result<Component, MiniMessageError> {
     let bytes = input.as_bytes();
     let len = bytes.len();

@@ -255,6 +255,17 @@ pub fn component_nbt() -> usize {
     component_fixture().to_nbt().id() as usize
 }
 
+pub fn component_nbt_encode() -> usize {
+    use minecraft_protocol::prelude::{BinaryWriter, EncodePacket};
+    let mut writer = BinaryWriter::with_capacity(256);
+    COMPONENT_FIXTURE
+        .encode(&mut writer, ProtocolVersion::V26_3)
+        .expect("encode component");
+    writer.len()
+}
+
+static COMPONENT_FIXTURE: LazyLock<Component> = LazyLock::new(component_fixture);
+
 pub fn component_legacy() -> usize {
     component_fixture().to_legacy_text().len()
 }
@@ -592,4 +603,213 @@ fn lobby_heavy_config_toml() -> String {
         .map(|index| format!("<gray>Line {index}: <green>{{online}}</green>"))
         .collect();
     toml::to_string_pretty(&config).expect("serialize lobby-heavy config")
+}
+
+// ---------------------------------------------------------------------------
+// Per-join / per-ping configuration-derived packet builds.
+// ---------------------------------------------------------------------------
+
+fn encoded_outbound_bytes(batch: Batch<PacketRegistry>, version: ProtocolVersion) -> usize {
+    futures::executor::block_on(async move {
+        let mut stream = batch.into_outbound_stream();
+        let mut total = 0;
+        while let Some(packet) = stream.next().await {
+            total += match packet {
+                OutboundPacket::Registry(packet) => packet
+                    .encode_packet(version)
+                    .expect("encode outbound packet")
+                    .size(),
+                OutboundPacket::Raw(packet) => packet.size(),
+            };
+        }
+        total
+    })
+}
+
+/// Registry data + tags + finish configuration sent in response to the
+/// client's known-packs answer (1.21+), encoded as the network task would.
+pub fn configuration_registry_packets(version: ProtocolVersion) -> usize {
+    use crate::server::packet_handler::PacketHandler;
+    use minecraft_packets::configuration::server_bound_known_packs_packet::ServerBoundKnownPacksPacket;
+
+    let mut client_state = crate::server::client_state::ClientState::default();
+    client_state.set_protocol_version(version);
+    client_state.set_state(State::Configuration);
+    let packet =
+        <ServerBoundKnownPacksPacket as minecraft_protocol::prelude::DecodePacket>::decode(
+            &mut minecraft_protocol::prelude::BinaryReader::new(&[0]),
+            version,
+        )
+        .expect("decode empty known packs");
+    let batch = packet
+        .handle(&mut client_state, &JOIN_SERVER_STATE)
+        .expect("known packs response");
+    encoded_outbound_bytes(batch, version)
+}
+
+/// Registry codec packet path for 1.20.2 (no known-packs exchange).
+pub fn configuration_login_acknowledged_v1_20_2() -> usize {
+    use crate::server::packet_handler::PacketHandler;
+    use minecraft_packets::login::login_acknowledged_packet::LoginAcknowledgedPacket;
+
+    let version = ProtocolVersion::V1_20_2;
+    let mut client_state = crate::server::client_state::ClientState::default();
+    client_state.set_protocol_version(version);
+    client_state.set_state(State::Login);
+    let batch = LoginAcknowledgedPacket::default()
+        .handle(&mut client_state, &JOIN_SERVER_STATE)
+        .expect("login acknowledged");
+    encoded_outbound_bytes(batch, version)
+}
+
+/// Full play-phase join (login packet, commands, welcome/action bar/tab list/
+/// boss bar/title/scoreboard, chunk cache, hotbar items) for `version`.
+pub fn join_play_packets(version: ProtocolVersion) -> usize {
+    use crate::server::packet_handler::PacketHandler;
+    use minecraft_packets::configuration::acknowledge_finish_configuration_packet::AcknowledgeConfigurationPacket;
+
+    let server_state = &*JOIN_SERVER_STATE;
+    let mut client_state = crate::server::client_state::ClientState::default();
+    client_state.set_protocol_version(version);
+    client_state.set_state(if version.supports_configuration_state() {
+        State::Configuration
+    } else {
+        State::Login
+    });
+    client_state.set_game_profile(crate::server::game_profile::GameProfile::new(
+        "BenchPlayer",
+        Uuid::nil(),
+        None,
+    ));
+    let batch = AcknowledgeConfigurationPacket {}
+        .handle(&mut client_state, server_state)
+        .expect("play join");
+    let total = encoded_outbound_bytes(batch, version);
+    server_state.unregister_lobby_session_with_leave_plan(client_state.lobby_session_id());
+    total
+}
+
+/// Unauthenticated server-list status response (MOTD + favicon).
+pub fn status_response(version: ProtocolVersion) -> usize {
+    use crate::server::packet_handler::PacketHandler;
+    use minecraft_packets::status::status_request_packet::StatusRequestPacket;
+
+    let mut client_state = crate::server::client_state::ClientState::default();
+    client_state.set_protocol_version(version);
+    client_state.set_state(State::Status);
+    let batch = StatusRequestPacket::default()
+        .handle(&mut client_state, &JOIN_SERVER_STATE)
+        .expect("status response");
+    encoded_outbound_bytes(batch, version)
+}
+
+/// Builds the 27-slot selector menu state for `version` (each open/resync).
+pub fn selector_menu_open(version: ProtocolVersion) -> usize {
+    let server_state = &*JOIN_SERVER_STATE;
+    let selector = server_state.lobby_selector().expect("selector configured");
+    let state = crate::server_state::build_selector_menu(
+        1,
+        server_state.lobby_destinations(),
+        selector.filler(),
+        version,
+    );
+    state.slots.len() + state.slot_map.len()
+}
+
+static JOIN_SERVER_STATE: LazyLock<crate::server_state::ServerState> =
+    LazyLock::new(join_server_state);
+
+fn join_server_state() -> crate::server_state::ServerState {
+    use crate::configuration::boss_bar::BossBarConfig;
+    use crate::configuration::lobby::{
+        SelectorFillerConfig, SelectorItemConfig, VisibilityToggleConfig,
+    };
+    use crate::configuration::scoreboard::{ScoreboardConfig, ScoreboardEnabledMode};
+    use crate::server_state::LobbyDestination;
+
+    let BossBarConfig::Enabled(boss_bar) = BossBarConfig::default() else {
+        unreachable!("default boss bar config is the enabled variant");
+    };
+    let favicon =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/public/favicon.png");
+
+    let mut builder = crate::server_state::ServerState::builder();
+    builder
+        .view_distance(2)
+        .max_players(100)
+        .description_text("<gold><bold>PicoLobby</bold></gold> <gray>{online}/{max_players} online")
+        .welcome_message("<green>Welcome to the lobby, <white>{player}</white>!")
+        .set_lobby_enabled(true)
+        .show_online_player_count(true)
+        .set_reply_to_status(true);
+    builder
+        .action_bar("<yellow>Right-click the compass to pick a server")
+        .expect("action bar");
+    builder
+        .tab_list(
+            "<gold><bold>PicoLobby</bold></gold><newline><gray>{online} players online",
+            "<gray>Hello <white>{player}</white>",
+        )
+        .expect("tab list");
+    builder.boss_bar(boss_bar).expect("boss bar");
+    builder
+        .title("<gold>Welcome", "<gray>{player}", 10, 70, 20)
+        .expect("title");
+    builder
+        .scoreboard(
+            ScoreboardConfig {
+                enabled: ScoreboardEnabledMode::Always,
+                title: "<bold>PicoLobby</bold>".to_string(),
+                update_interval_ms: 1000,
+                lines: vec![
+                    "<gray>Player: <white>{player}".to_string(),
+                    "<green>{online}<dark_gray>/<green>{max_players}".to_string(),
+                    "<gray>Server: <white>{server}".to_string(),
+                ],
+            },
+            true,
+        )
+        .expect("scoreboard");
+    builder.fav_icon(favicon).expect("favicon");
+    builder
+        .set_lobby_destinations(
+            (0..16)
+                .map(|index| {
+                    LobbyDestination::new(
+                        format!("server-{index}"),
+                        format!("<green><bold>Server {index}</bold></green>"),
+                        format!("server-{index}"),
+                    )
+                    .with_lore(vec![
+                        "<gray>Click to connect.".to_string(),
+                        "<dark_gray>A benchmark destination".to_string(),
+                    ])
+                })
+                .collect(),
+        )
+        .expect("destinations")
+        .set_lobby_selector(Some(SelectorItemConfig {
+            slot: 4,
+            item: "minecraft:compass".to_string(),
+            display_name: Some("<gold>Server Selector".to_string()),
+            lore: vec!["<gray>Right-click to open".to_string()],
+            filler: Some(SelectorFillerConfig {
+                item: "minecraft:gray_stained_glass_pane".to_string(),
+                display_name: Some(String::new()),
+                lore: vec![],
+            }),
+        }))
+        .expect("selector")
+        .set_lobby_visibility_toggle(Some(VisibilityToggleConfig {
+            slot: 8,
+            item: "minecraft:ender_eye".to_string(),
+            display_name_on: Some("<green>Players: shown".to_string()),
+            display_name_off: Some("<red>Players: hidden".to_string()),
+            lore_on: vec!["<gray>Click to hide players".to_string()],
+            lore_off: vec!["<gray>Click to show players".to_string()],
+            message_on: None,
+            message_off: None,
+        }))
+        .expect("visibility toggle");
+    builder.build().expect("build join server state")
 }
