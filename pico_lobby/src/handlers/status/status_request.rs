@@ -3,6 +3,7 @@ use crate::server::client_state::ClientState;
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::PacketRegistry;
 use crate::server_state::ServerState;
+#[cfg(test)]
 use minecraft_packets::status::data::status_response::StatusResponse;
 use minecraft_packets::status::status_request_packet::StatusRequestPacket;
 use minecraft_packets::status::status_response_packet::StatusResponsePacket;
@@ -29,21 +30,49 @@ impl PacketHandler for StatusRequestPacket {
                 )
             };
 
-        let motd = server_state
-            .motd()
-            .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
-        let status_response = StatusResponse::new(
-            version_string,
-            version_number,
-            &motd,
-            server_state.server_list_online_players(),
-            server_state.max_players(),
-            server_state.fav_icon(),
-        );
-        let packet = StatusResponsePacket::from_status_response(&status_response);
+        let json = status_response_json(server_state, &version_string, version_number);
+        let packet = StatusResponsePacket::from_json(json);
         batch.queue(|| PacketRegistry::StatusResponse(packet));
         Ok(batch)
     }
+}
+
+/// Builds the status response JSON, byte-identical to serializing a
+/// [`StatusResponse`] (`version`, `players`, `description`, `favicon`,
+/// `enforcesSecureChat`), but splicing in the MOTD and favicon that were
+/// serialized once at load instead of re-rendering the MOTD and cloning +
+/// re-escaping the base64 favicon on every ping.
+fn status_response_json(
+    server_state: &ServerState,
+    version_name: &str,
+    version_protocol: i32,
+) -> String {
+    use std::fmt::Write;
+
+    // One lobby lock: the advertised count and the MOTD `{online}` share it.
+    let online = server_state.online_players();
+    let description = server_state.status_description_json(online);
+    let fav_icon = server_state.status_fav_icon_json();
+    let version_name = serde_json::to_string(version_name).unwrap_or_default();
+
+    let mut json = String::with_capacity(
+        128 + version_name.len() + description.len() + fav_icon.map_or(0, str::len),
+    );
+    json.push_str(r#"{"version":{"name":"#);
+    json.push_str(&version_name);
+    let _ = write!(
+        json,
+        r#","protocol":{version_protocol}}},"players":{{"max":{},"online":{}}},"description":"#,
+        server_state.max_players(),
+        server_state.server_list_online_players_from(online),
+    );
+    json.push_str(&description);
+    if let Some(fav_icon) = fav_icon {
+        json.push_str(r#","favicon":"#);
+        json.push_str(fav_icon);
+    }
+    json.push_str(r#","enforcesSecureChat":false}"#);
+    json
 }
 
 #[cfg(test)]
@@ -66,6 +95,61 @@ mod tests {
         server_state_builder.set_reply_to_status(true);
         server_state_builder.set_allow_unsupported_versions(true);
         server_state_builder.build().unwrap()
+    }
+
+    /// The historical per-ping path: render the MOTD, clone the favicon and
+    /// serialize a `StatusResponse`.
+    fn uncached_status_json(server_state: &ServerState, name: &str, protocol: i32) -> String {
+        let status_response = StatusResponse::new(
+            name.to_string(),
+            protocol,
+            &server_state.motd(),
+            server_state.server_list_online_players(),
+            server_state.max_players(),
+            server_state
+                .status_fav_icon_json()
+                .map(|json| serde_json::from_str::<String>(json).unwrap()),
+        );
+        StatusResponsePacket::from_status_response(&status_response)
+            .json_response()
+            .to_string()
+    }
+
+    #[test]
+    fn spliced_status_json_matches_status_response_serialization() {
+        let favicon =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/public/favicon.png");
+        for motd in [
+            "",
+            "A Minecraft Server",
+            "<gold><bold>Pico\"Lobby\"</bold></gold> <gray>{online}/{max_players} on {server}",
+            "<red>{player}</red>static",
+        ] {
+            for with_favicon in [false, true] {
+                for show_count in [false, true] {
+                    let mut builder = ServerState::builder();
+                    builder
+                        .description_text(motd)
+                        .max_players(42)
+                        .set_lobby_enabled(false)
+                        .show_online_player_count(show_count);
+                    if with_favicon {
+                        builder.fav_icon(&favicon).unwrap();
+                    }
+                    let server_state = builder.build().unwrap();
+                    server_state.increment();
+                    server_state.increment();
+
+                    for (name, protocol) in [("1.21.4", 769), ("PicoLobby 1.7.2-\"x\"", -1)] {
+                        assert_eq!(
+                            status_response_json(&server_state, name, protocol),
+                            uncached_status_json(&server_state, name, protocol),
+                            "motd {motd:?} favicon {with_favicon} show {show_count}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -167,6 +167,77 @@ impl Component {
     }
 }
 
+const NBT_TAG_END: u8 = 0;
+const NBT_TAG_BYTE: u8 = 1;
+const NBT_TAG_STRING: u8 = 8;
+const NBT_TAG_LIST: u8 = 9;
+const NBT_TAG_COMPOUND: u8 = 10;
+
+impl Component {
+    /// NBT strings are length-prefixed with a `u16`; mirrors the check done by
+    /// `pico_nbt` so oversize strings fail before anything is written.
+    fn nbt_strings_fit(&self) -> bool {
+        self.text.len() <= usize::from(u16::MAX)
+            && self
+                .color
+                .as_ref()
+                .is_none_or(|color| color.len() <= usize::from(u16::MAX))
+            && self.extra.iter().all(Self::nbt_strings_fit)
+    }
+
+    /// Writes the compound payload (named entries + `TAG_End`) in the same key
+    /// order as [`Component::to_nbt`].
+    fn write_nbt_compound_body(&self, writer: &mut BinaryWriter) -> Result<(), BinaryWriterError> {
+        write_nbt_named_string(writer, "text", &self.text)?;
+        if let Some(color) = &self.color {
+            write_nbt_named_string(writer, "color", color)?;
+        }
+        for (enabled, name) in [
+            (self.bold, "bold"),
+            (self.italic, "italic"),
+            (self.underlined, "underlined"),
+            (self.strikethrough, "strikethrough"),
+            (self.obfuscated, "obfuscated"),
+        ] {
+            if enabled {
+                writer.write_bytes(&[NBT_TAG_BYTE])?;
+                write_nbt_string(writer, name)?;
+                writer.write_bytes(&[1])?;
+            }
+        }
+        if !self.extra.is_empty() {
+            writer.write_bytes(&[NBT_TAG_LIST])?;
+            write_nbt_string(writer, "extra")?;
+            let len = i32::try_from(self.extra.len())
+                .map_err(|_| BinaryWriterError::UnsupportedOperation)?;
+            writer.write_bytes(&[NBT_TAG_COMPOUND])?;
+            writer.write_bytes(&len.to_be_bytes())?;
+            for extra in &self.extra {
+                extra.write_nbt_compound_body(writer)?;
+            }
+        }
+        writer.write_bytes(&[NBT_TAG_END])?;
+        Ok(())
+    }
+}
+
+fn write_nbt_named_string(
+    writer: &mut BinaryWriter,
+    name: &str,
+    value: &str,
+) -> Result<(), BinaryWriterError> {
+    writer.write_bytes(&[NBT_TAG_STRING])?;
+    write_nbt_string(writer, name)?;
+    write_nbt_string(writer, value)
+}
+
+fn write_nbt_string(writer: &mut BinaryWriter, value: &str) -> Result<(), BinaryWriterError> {
+    let len = u16::try_from(value.len()).map_err(|_| BinaryWriterError::UnsupportedOperation)?;
+    writer.write_bytes(&len.to_be_bytes())?;
+    writer.write_bytes(value.as_bytes())?;
+    Ok(())
+}
+
 impl EncodePacket for Component {
     fn encode(
         &self,
@@ -174,10 +245,84 @@ impl EncodePacket for Component {
         protocol_version: ProtocolVersion,
     ) -> Result<(), BinaryWriterError> {
         if protocol_version.is_after_inclusive(ProtocolVersion::V1_20_3) {
-            self.to_nbt().encode(writer, protocol_version)?;
+            // Serialize straight to network NBT (nameless root compound, which
+            // applies to every version >= 1.20.2) instead of building an
+            // intermediate `pico_nbt::Value` tree that clones every string.
+            // Output is byte-identical to `self.to_nbt().encode(..)`.
+            if !self.nbt_strings_fit() {
+                return Err(BinaryWriterError::UnsupportedOperation);
+            }
+            writer.write_bytes(&[NBT_TAG_COMPOUND])?;
+            self.write_nbt_compound_body(writer)?;
         } else {
             self.to_json().encode(writer, protocol_version)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::parse_mini_message;
+
+    fn encode(component: &Component, version: ProtocolVersion) -> Vec<u8> {
+        let mut writer = BinaryWriter::new();
+        component.encode(&mut writer, version).unwrap();
+        writer.into_inner()
+    }
+
+    fn encode_via_value(component: &Component, version: ProtocolVersion) -> Vec<u8> {
+        let mut writer = BinaryWriter::new();
+        component.to_nbt().encode(&mut writer, version).unwrap();
+        writer.into_inner()
+    }
+
+    #[test]
+    fn direct_nbt_encoding_matches_value_encoding() {
+        let components = [
+            Component::default(),
+            Component::new("plain"),
+            parse_mini_message(
+                "<gray>[Lobby]</gray> <white>Welcome, <green><bold>Steve</bold></green></white><newline/><yellow><italic><underlined><st><obf>all</obf>",
+            )
+            .unwrap(),
+            Component {
+                text: "nested".to_string(),
+                color: Some("red".to_string()),
+                extra: vec![Component {
+                    text: "inner".to_string(),
+                    extra: vec![Component::new("deep")],
+                    ..Component::default()
+                }],
+                ..Component::default()
+            },
+            Component::new("unicode \u{00a7} \u{1F600}"),
+        ];
+        for version in [
+            ProtocolVersion::V1_20_3,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::latest(),
+        ] {
+            for component in &components {
+                assert_eq!(
+                    encode(component, version),
+                    encode_via_value(component, version),
+                    "{component:?} on {version:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversize_nbt_string_is_rejected_without_writing() {
+        let component = Component::new("x".repeat(usize::from(u16::MAX) + 1));
+        let mut writer = BinaryWriter::new();
+        assert!(
+            component
+                .encode(&mut writer, ProtocolVersion::latest())
+                .is_err()
+        );
+        assert!(writer.is_empty());
     }
 }

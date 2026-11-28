@@ -12,6 +12,11 @@ impl StatusResponsePacket {
         StatusResponsePacket { json_response }
     }
 
+    /// Wraps an already-serialized status response JSON document.
+    pub fn from_json(json_response: String) -> Self {
+        StatusResponsePacket { json_response }
+    }
+
     pub fn json_response(&self) -> &str {
         &self.json_response
     }

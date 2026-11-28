@@ -1,5 +1,6 @@
 use crate::server::batch::Batch;
 use crate::server::client_state::ClientState;
+use crate::server::config_packet_cache::{CachedPacketsResult, VersionPacketCache};
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::PacketRegistry;
 use crate::server_brand::SERVER_BRAND;
@@ -17,6 +18,7 @@ use minecraft_packets::login::login_acknowledged_packet::LoginAcknowledgedPacket
 use minecraft_protocol::prelude::{ProtocolVersion, State, VarInt};
 use pico_precomputed_registries::PrecomputedRegistries;
 use pico_registries::registry_provider::RegistryProvider;
+use std::sync::LazyLock;
 
 impl PacketHandler for LoginAcknowledgedPacket {
     fn handle(
@@ -78,16 +80,41 @@ fn send_configuration_registry_packets(
     batch: &mut Batch<PacketRegistry>,
     protocol_version: ProtocolVersion,
 ) -> Result<(), PacketHandlerError> {
+    // Registry data and tags only depend on the protocol version, so they are
+    // encoded once per version and shared by every join.
+    let packets = registry_packets(protocol_version).map_err(PacketHandlerError::Custom)?;
+    batch.chain_raw_packet_cache(packets);
+
+    // Send Finished Configuration
+    let packet = FinishConfigurationPacket {};
+    batch.queue(|| PacketRegistry::FinishConfiguration(packet));
+    Ok(())
+}
+
+/// Encoded registry data (+ tags since 1.21.6) for `protocol_version`, cached
+/// process-wide.
+fn registry_packets(protocol_version: ProtocolVersion) -> CachedPacketsResult {
+    static CACHE: LazyLock<VersionPacketCache> = LazyLock::new(VersionPacketCache::default);
+    CACHE.get_or_encode(protocol_version, || {
+        build_registry_packets(protocol_version).map_err(|err| err.to_string())
+    })
+}
+
+/// Builds the (uncached) registry data and tags packets for `protocol_version`.
+fn build_registry_packets(
+    protocol_version: ProtocolVersion,
+) -> Result<Vec<PacketRegistry>, PacketHandlerError> {
     let registry_provider = PrecomputedRegistries::new(protocol_version);
+    let mut packets = Vec::new();
 
     // Send Registry Data
     if protocol_version.is_after_inclusive(ProtocolVersion::V1_20_5) {
         // Since 1.20.5, each registry is sent in its own packet
-        batch.chain_iter(
+        packets.extend(
             registry_provider
                 .get_registry_data_v1_20_5()?
                 .into_iter()
-                .map(move |(registry_id, registry_entries)| {
+                .map(|(registry_id, registry_entries)| {
                     let entries = registry_entries
                         .iter()
                         .map(|entry| {
@@ -103,10 +130,12 @@ fn send_configuration_registry_packets(
         // Since 1.20.2, all registries are sent in their own packet during the configuration state, still as a single NBT tag
         let registry_codec = registry_provider.get_registry_codec_v1_16()?;
         let packet = RegistryDataPacket::codec(registry_codec);
-        batch.queue(|| PacketRegistry::RegistryData(packet));
+        packets.push(PacketRegistry::RegistryData(packet));
     } else {
         // Registries are sent in the Join Game packet for versions prior to 1.20.2 since configuration state does not exist
-        unreachable!();
+        return Err(PacketHandlerError::invalid_state(
+            "Configuration state not supported for this version",
+        ));
     }
 
     // Send tags
@@ -136,20 +165,19 @@ fn send_configuration_registry_packets(
             .collect();
 
         let packet = UpdateTagsPacket::new(tagged_registries);
-        batch.queue(|| PacketRegistry::UpdateTags(packet));
+        packets.push(PacketRegistry::UpdateTags(packet));
     }
 
-    // Send Finished Configuration
-    let packet = FinishConfigurationPacket {};
-    batch.queue(|| PacketRegistry::FinishConfiguration(packet));
-    Ok(())
+    Ok(packets)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::batch::OutboundPacket;
     use futures::StreamExt;
     use minecraft_protocol::prelude::ProtocolVersion;
+    use net::raw_packet::RawPacket;
 
     fn server_state() -> ServerState {
         ServerState::builder().build().unwrap()
@@ -199,6 +227,45 @@ mod tests {
         ));
     }
 
+    /// Outbound packets as either a typed packet or raw cached bytes.
+    #[allow(clippy::large_enum_variant)]
+    enum Sent {
+        Registry(PacketRegistry),
+        Raw(RawPacket),
+    }
+
+    async fn collect_outbound(batch: Batch<PacketRegistry>) -> Vec<Sent> {
+        batch
+            .into_outbound_stream()
+            .map(|packet| match packet {
+                OutboundPacket::Registry(packet) => Sent::Registry(packet),
+                OutboundPacket::Raw(packet) => Sent::Raw(packet),
+            })
+            .collect()
+            .await
+    }
+
+    fn raw_count(packets: &[Sent]) -> usize {
+        packets
+            .iter()
+            .filter(|packet| matches!(packet, Sent::Raw(_)))
+            .count()
+    }
+
+    fn uncached_bytes(protocol_version: ProtocolVersion) -> Vec<Vec<u8>> {
+        build_registry_packets(protocol_version)
+            .unwrap()
+            .into_iter()
+            .map(|packet| {
+                packet
+                    .encode_packet(protocol_version)
+                    .unwrap()
+                    .bytes()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn test_configuration_packets_v1_20_2() {
         // Given
@@ -206,22 +273,19 @@ mod tests {
 
         // When
         send_configuration_packets(&mut batch, ProtocolVersion::V1_20_2).unwrap();
-        let mut batch = batch.into_stream();
+        let packets = collect_outbound(batch).await;
 
-        // Then
+        // Then: brand, one registry codec packet, finish configuration
+        assert_eq!(packets.len(), 3);
         assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::ConfigurationClientBoundPluginMessage(_)
+            packets[0],
+            Sent::Registry(PacketRegistry::ConfigurationClientBoundPluginMessage(_))
         ));
+        assert!(matches!(packets[1], Sent::Raw(_)));
         assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::RegistryData(_)
+            packets[2],
+            Sent::Registry(PacketRegistry::FinishConfiguration(_))
         ));
-        assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::FinishConfiguration(_)
-        ));
-        assert!(batch.next().await.is_none());
     }
 
     #[tokio::test]
@@ -231,24 +295,21 @@ mod tests {
 
         // When
         send_configuration_packets(&mut batch, ProtocolVersion::V1_20_5).unwrap();
-        let mut batch = batch.into_stream();
+        let packets = collect_outbound(batch).await;
 
         // Then
         assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::ConfigurationClientBoundPluginMessage(_)
+            packets.first(),
+            Some(Sent::Registry(
+                PacketRegistry::ConfigurationClientBoundPluginMessage(_)
+            ))
         ));
-        for _ in 0..5 {
-            assert!(matches!(
-                batch.next().await.unwrap(),
-                PacketRegistry::RegistryData(_)
-            ));
-        }
+        assert_eq!(raw_count(&packets), 5);
         assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::FinishConfiguration(_)
+            packets.last(),
+            Some(Sent::Registry(PacketRegistry::FinishConfiguration(_)))
         ));
-        assert!(batch.next().await.is_none());
+        assert_eq!(packets.len(), 7);
     }
 
     #[tokio::test]
@@ -279,20 +340,15 @@ mod tests {
 
         // When
         send_configuration_registry_packets(&mut batch, ProtocolVersion::V1_20_5).unwrap();
-        let mut batch = batch.into_stream();
+        let packets = collect_outbound(batch).await;
 
         // Then
-        for _ in 0..5 {
-            assert!(matches!(
-                batch.next().await.unwrap(),
-                PacketRegistry::RegistryData(_)
-            ));
-        }
+        assert_eq!(packets.len(), 6);
+        assert_eq!(raw_count(&packets), 5);
         assert!(matches!(
-            batch.next().await.unwrap(),
-            PacketRegistry::FinishConfiguration(_)
+            packets.last(),
+            Some(Sent::Registry(PacketRegistry::FinishConfiguration(_)))
         ));
-        assert!(batch.next().await.is_none());
     }
 
     #[tokio::test]
@@ -304,21 +360,86 @@ mod tests {
 
         // When
         send_configuration_registry_packets(&mut batch, ProtocolVersion::V1_21_4).unwrap();
-        let packets = batch.into_stream().collect::<Vec<_>>().await;
+        let packets = collect_outbound(batch).await;
 
         // Then
         assert_eq!(
-            packets
-                .iter()
-                .filter(|packet| matches!(packet, PacketRegistry::RegistryData(_)))
-                .count(),
+            raw_count(&packets),
             registry_count,
             "known-pack responses should send PicoLobby's full configured registry set"
         );
         assert!(matches!(
             packets.last(),
-            Some(PacketRegistry::FinishConfiguration(_))
+            Some(Sent::Registry(PacketRegistry::FinishConfiguration(_)))
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_registry_packets_match_uncached_encoding() {
+        for protocol_version in [
+            ProtocolVersion::V1_20_2,
+            ProtocolVersion::V1_20_3,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::V1_21,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V1_21_6,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_2,
+            ProtocolVersion::latest(),
+        ] {
+            // Given
+            let expected = uncached_bytes(protocol_version);
+
+            // When: first (cold) and second (hot) join
+            for _ in 0..2 {
+                let mut batch = Batch::new();
+                send_configuration_registry_packets(&mut batch, protocol_version).unwrap();
+                let packets = collect_outbound(batch).await;
+
+                // Then
+                let raw: Vec<Vec<u8>> = packets
+                    .iter()
+                    .filter_map(|packet| match packet {
+                        Sent::Raw(raw) => Some(raw.bytes().to_vec()),
+                        Sent::Registry(_) => None,
+                    })
+                    .collect();
+                assert_eq!(raw, expected, "{protocol_version:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tags_are_cached_from_v1_21_6() {
+        let packets = build_registry_packets(ProtocolVersion::V1_21_6).unwrap();
+        assert!(matches!(
+            packets.last(),
+            Some(PacketRegistry::UpdateTags(_))
+        ));
+        let packets = build_registry_packets(ProtocolVersion::V1_21_5).unwrap();
+        assert!(
+            !packets
+                .iter()
+                .any(|packet| matches!(packet, PacketRegistry::UpdateTags(_)))
+        );
+    }
+
+    #[test]
+    fn cached_tags_include_block_tags_from_v26_2() {
+        for protocol_version in [ProtocolVersion::V26_2, ProtocolVersion::latest()] {
+            let cached = registry_packets(protocol_version).unwrap();
+            let tags = cached.last().unwrap().bytes();
+            let needle = b"minecraft:climbable";
+            assert!(
+                tags.windows(needle.len()).any(|window| window == needle),
+                "{protocol_version:?} Update Tags should carry block tags"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_versions_have_no_registry_packets() {
+        assert!(registry_packets(ProtocolVersion::V1_20).is_err());
     }
 
     #[test]
