@@ -1,10 +1,10 @@
 use crate::server::packet_registry::PacketRegistry;
 use crate::server_state::{
-    EntityId, LobbyJoinPlan, LobbyLeavePlan, LobbyMetadataPlan, LobbyNpc, LobbyNpcKind,
-    LobbyNpcSpawnPlan, LobbyPosition, LobbyRecipient, LobbySpawnInfo,
+    EntityId, LobbyJoinPlan, LobbyMetadataPlan, LobbyNpc, LobbyNpcKind, LobbyNpcSpawnPlan,
+    LobbyPosition, LobbySpawnInfo,
 };
 #[cfg(test)]
-use crate::server_state::{LobbyMovementPlan, LobbySwingPlan};
+use crate::server_state::{LobbyLeavePlan, LobbyMovementPlan, LobbyRecipient, LobbySwingPlan};
 use minecraft_packets::play::animate_packet::AnimatePacket;
 use minecraft_packets::play::destroy_entities_packet::DestroyEntitiesPacket;
 use minecraft_packets::play::move_entity_packet::{
@@ -24,6 +24,7 @@ use minecraft_protocol::prelude::{ProtocolVersion, Uuid};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+#[cfg(test)]
 pub struct LobbyPacketBatch {
     #[allow(dead_code)]
     pub recipient: LobbyRecipient,
@@ -107,6 +108,7 @@ pub struct LobbySwingPacketBatch {
     pub packets: Vec<PacketRegistry>,
 }
 
+#[cfg(test)]
 pub fn leave_visibility_batches(plan: &LobbyLeavePlan) -> Vec<LobbyPacketBatch> {
     plan.recipients
         .iter()
@@ -161,8 +163,11 @@ pub fn leave_visibility_packets(
 }
 
 #[cfg(test)]
-pub fn movement_visibility_batches(plan: &LobbyMovementPlan) -> Vec<LobbyMovementPacketBatch> {
-    plan.recipients
+pub fn movement_visibility_batches(
+    plan: &LobbyMovementPlan,
+    recipients: &[LobbyRecipient],
+) -> Vec<LobbyMovementPacketBatch> {
+    recipients
         .iter()
         .filter(|recipient| supports_movement_visibility(recipient.protocol_version))
         .filter_map(|recipient| {
@@ -393,20 +398,46 @@ pub fn join_visibility_packets_for_newcomer(
     Vec::new()
 }
 
+/// Packets that existing players of `version` receive to see `plan`'s newcomer.
+/// They depend only on the recipient's protocol version, so a join broadcast
+/// encodes them once per version.
+pub fn join_visibility_packets_for_existing(
+    plan: &LobbyJoinPlan,
+    version: ProtocolVersion,
+) -> Vec<PacketRegistry> {
+    if version.is_after_inclusive(ProtocolVersion::V1_20_2) {
+        player_spawn_packets_current(&plan.new_session)
+    } else if version.is_after_inclusive(ProtocolVersion::V1_7_2)
+        && version.is_before_inclusive(ProtocolVersion::V1_20)
+    {
+        player_spawn_packets_legacy(&plan.new_session, version)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Absolute position packets for a periodic movement resync: the entity's full
+/// position plus its head rotation.
+pub fn movement_sync_packets_inline(
+    recipient_version: ProtocolVersion,
+    moving_entity_id: EntityId,
+    current_position: LobbyPosition,
+) -> PacketList {
+    PacketList::Two(
+        teleport_visibility_packet(recipient_version, moving_entity_id, current_position),
+        PacketRegistry::RotateHead(RotateHeadPacket::new(
+            moving_entity_id.get(),
+            current_position.yaw,
+        )),
+    )
+}
+
+#[cfg(test)]
 pub fn join_visibility_batches_for_existing(plan: &LobbyJoinPlan) -> Vec<LobbyPacketBatch> {
     plan.existing_recipients
         .iter()
         .filter_map(|recipient| {
-            let version = recipient.protocol_version;
-            let packets = if version.is_after_inclusive(ProtocolVersion::V1_20_2) {
-                player_spawn_packets_current(&plan.new_session)
-            } else if version.is_after_inclusive(ProtocolVersion::V1_7_2)
-                && version.is_before_inclusive(ProtocolVersion::V1_20)
-            {
-                player_spawn_packets_legacy(&plan.new_session, version)
-            } else {
-                Vec::new()
-            };
+            let packets = join_visibility_packets_for_existing(plan, recipient.protocol_version);
             if packets.is_empty() {
                 None
             } else {
@@ -619,14 +650,13 @@ mod tests {
     fn movement_plan(
         previous_position: LobbyPosition,
         current_position: LobbyPosition,
-        recipients: Vec<LobbyRecipient>,
     ) -> LobbyMovementPlan {
         LobbyMovementPlan {
             moving_session_id: LobbySessionId::new(99),
             moving_entity_id: EntityId::new(300),
             previous_position,
             current_position,
-            recipients,
+            absolute_sync: false,
         }
     }
 
@@ -803,16 +833,18 @@ mod tests {
 
     #[test]
     fn movement_batches_include_old_mid_and_current_protocol_slices() {
-        let batches = movement_visibility_batches(&movement_plan(
-            LobbyPosition::new(1.0, 2.0, 3.0, 0.0, 0.0),
-            LobbyPosition::new(1.5, 2.0, 3.0, 0.0, 0.0),
-            vec![
+        let batches = movement_visibility_batches(
+            &movement_plan(
+                LobbyPosition::new(1.0, 2.0, 3.0, 0.0, 0.0),
+                LobbyPosition::new(1.5, 2.0, 3.0, 0.0, 0.0),
+            ),
+            &[
                 recipient(1, ProtocolVersion::V1_18_2),
                 recipient(2, ProtocolVersion::V1_19_4),
                 recipient(3, ProtocolVersion::V1_20_5),
                 recipient(4, ProtocolVersion::V1_21),
             ],
-        ));
+        );
 
         assert_eq!(batches.len(), 4);
         assert_eq!(

@@ -172,7 +172,7 @@ impl LobbyMovementPlanFixture {
                 self.entity_id,
                 LobbyPosition::new(f64::from(self.step), 64.0, 0.0, 0.0, 0.0),
             )
-            .map_or(0, |plan| plan.recipients.len())
+            .map_or(0, |plan| usize::from(plan.absolute_sync))
     }
 }
 

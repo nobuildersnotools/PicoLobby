@@ -12,6 +12,7 @@ use crate::server::client_state::ClientState;
 use crate::server::game_mode::GameMode;
 use base64::engine::general_purpose;
 use base64::{Engine, alphabet, engine};
+pub use broadcast_registry::{LobbyBroadcastBucket, LobbyBroadcastRegistry};
 pub use lobby::{
     ChatVisibility, EntityId, LobbyChatPlan, LobbyJoinPlan, LobbyLeavePlan,
     LobbyLifecycleMessagePlan, LobbyMetadataPlan, LobbyMovementPlan, LobbyNpc, LobbyNpcInteraction,
@@ -44,6 +45,7 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::debug;
 
+mod broadcast_registry;
 mod legacy_items;
 mod lobby;
 mod navigation;
@@ -296,7 +298,7 @@ pub struct ServerState {
     lobby_selector: Option<LobbySelector>,
     lobby_visibility_toggle: Option<LobbyVisibilityToggle>,
     lobby_state: Arc<Mutex<LobbyState>>,
-    lobby_broadcast_senders: Arc<RwLock<HashMap<LobbySessionId, mpsc::Sender<RawPacket>>>>,
+    lobby_broadcast_senders: Arc<RwLock<LobbyBroadcastRegistry>>,
     show_online_player_count: bool,
     game_mode: GameMode,
     hardcore: bool,
@@ -718,6 +720,10 @@ impl ServerState {
             return false;
         };
 
+        self.lobby_broadcast_senders
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_players_visible(session_id, client_state.players_visible());
         self.lobby_state()
             .update_players_visible(session_id, client_state.players_visible())
     }
@@ -844,6 +850,8 @@ impl ServerState {
         &self,
         session_id: LobbySessionId,
         sender: mpsc::Sender<RawPacket>,
+        protocol_version: ProtocolVersion,
+        players_visible: bool,
     ) {
         if !self.lobby_enabled {
             return;
@@ -851,7 +859,17 @@ impl ServerState {
         self.lobby_broadcast_senders
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id, sender);
+            .insert(session_id, sender, protocol_version, players_visible);
+    }
+
+    /// Visible lobby recipients grouped by protocol version, for broadcasts that
+    /// go to every player who can see others (movement). Cheap: clones an `Arc`
+    /// that is rebuilt only on join, leave, or visibility toggle.
+    pub fn lobby_visible_broadcast_buckets(&self) -> Arc<[LobbyBroadcastBucket]> {
+        self.lobby_broadcast_senders
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .visible_buckets()
     }
 
     pub fn remove_lobby_broadcast_sender(&self, session_id: LobbySessionId) {
@@ -861,7 +879,7 @@ impl ServerState {
         self.lobby_broadcast_senders
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&session_id);
+            .remove(session_id);
     }
 
     pub fn lobby_scoreboard_sessions(&self) -> Vec<ScoreboardSessionSnapshot> {
@@ -884,7 +902,7 @@ impl ServerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut map = HashMap::with_capacity(recipients.len());
         for r in recipients {
-            if let Some(sender) = senders.get(&r.session_id) {
+            if let Some(sender) = senders.sender(r.session_id) {
                 map.insert(r.session_id, sender.clone());
             }
         }
@@ -909,7 +927,7 @@ impl ServerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut buckets: HashMap<ProtocolVersion, Vec<mpsc::Sender<RawPacket>>> = HashMap::new();
         for r in recipients {
-            if let Some(sender) = senders.get(&r.session_id) {
+            if let Some(sender) = senders.sender(r.session_id) {
                 buckets
                     .entry(r.protocol_version)
                     .or_default()
@@ -1530,7 +1548,7 @@ impl ServerStateBuilder {
             lobby_selector: self.lobby_selector,
             lobby_visibility_toggle: self.lobby_visibility_toggle,
             lobby_state: Arc::new(Mutex::new(LobbyState::with_npcs(self.lobby_npcs))),
-            lobby_broadcast_senders: Arc::new(RwLock::new(HashMap::new())),
+            lobby_broadcast_senders: Arc::new(RwLock::new(LobbyBroadcastRegistry::default())),
             show_online_player_count: self.show_online_player_count,
             game_mode: self.game_mode,
             hardcore: self.hardcore,

@@ -6,10 +6,11 @@ use crate::server::lobby_chat::{
     private_message_packets_for_plan,
 };
 use crate::server::lobby_visibility::{
-    delayed_npc_tab_list_remove_batches_for_join, join_visibility_batches_for_existing,
-    join_visibility_packets_for_newcomer, leave_visibility_batches,
-    metadata_visibility_packets_inline, movement_visibility_packets_inline,
-    npc_spawn_packets_for_join, swing_visibility_packets_inline,
+    delayed_npc_tab_list_remove_batches_for_join, join_visibility_packets_for_existing,
+    join_visibility_packets_for_newcomer, leave_visibility_packets,
+    metadata_visibility_packets_inline, movement_sync_packets_inline,
+    movement_visibility_packets_inline, npc_spawn_packets_for_join,
+    swing_visibility_packets_inline,
 };
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::{
@@ -35,7 +36,6 @@ use std::num::TryFromIntError;
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -61,7 +61,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 1000;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Server {
-    state: Arc<RwLock<ServerState>>,
+    state: Arc<ServerState>,
     listen_address: ServerAddress,
     connection_limiter: Arc<Semaphore>,
 }
@@ -69,7 +69,7 @@ pub struct Server {
 impl Server {
     pub fn new(listen_address: &ServerAddress, state: ServerState) -> Self {
         Self {
-            state: Arc::new(RwLock::new(state)),
+            state: Arc::new(state),
             listen_address: listen_address.clone(),
             connection_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
@@ -197,7 +197,7 @@ impl From<PacketStreamError> for PacketProcessingError {
 
 async fn process_packet(
     client_data: &ClientData,
-    server_state: &Arc<RwLock<ServerState>>,
+    server_state: &Arc<ServerState>,
     raw_packet: RawPacket,
     was_in_play_state: &mut bool,
     broadcast_tx: &mpsc::Sender<RawPacket>,
@@ -208,8 +208,8 @@ async fn process_packet(
     let decoded_packet = PacketRegistry::decode_packet(protocol_version, state, raw_packet)?;
 
     let batch = {
-        let server_state_guard = server_state.read().await;
-        decoded_packet.handle(&mut client_state, &server_state_guard)?
+        let server_state_guard: &ServerState = server_state;
+        decoded_packet.handle(&mut client_state, server_state_guard)?
     };
 
     let protocol_version = client_state.protocol_version();
@@ -221,10 +221,15 @@ async fn process_packet(
     if first_play_packet {
         *was_in_play_state = true;
         {
-            let server_state_guard = server_state.read().await;
+            let server_state_guard: &ServerState = server_state;
             if server_state_guard.lobby_enabled() {
                 if let Some(session_id) = client_state.lobby_session_id() {
-                    server_state_guard.set_lobby_broadcast_sender(session_id, broadcast_tx.clone());
+                    server_state_guard.set_lobby_broadcast_sender(
+                        session_id,
+                        broadcast_tx.clone(),
+                        protocol_version,
+                        client_state.players_visible(),
+                    );
                     join_session_id = Some(session_id);
                 }
             } else {
@@ -247,21 +252,25 @@ async fn process_packet(
         let pending_packet = match pending_packet {
             OutboundPacket::Registry(packet) => packet,
             OutboundPacket::Raw(raw_packet) => {
-                client_data.write_packet(raw_packet).await?;
+                client_data.queue_packet(&raw_packet).await?;
                 continue;
             }
         };
         let enable_compression = matches!(pending_packet, PacketRegistry::SetCompression(..));
         let raw_packet = pending_packet.encode_packet(protocol_version)?;
-        client_data.write_packet(raw_packet).await?;
+        // Queued frames keep their order, so the SetCompression frame is already
+        // framed uncompressed before compression is switched on below.
+        client_data.queue_packet(&raw_packet).await?;
         if enable_compression
-            && let Some(compression_settings) = server_state.read().await.compression_settings()
+            && let Some(compression_settings) = server_state.compression_settings()
         {
             let mut packet_stream = client_data.stream().await;
             packet_stream
                 .set_compression(compression_settings.threshold, compression_settings.level);
         }
     }
+
+    client_data.flush().await?;
 
     let pending_metadata_plan = client_state.take_pending_metadata_plan();
     let pending_movement_plan = client_state.take_pending_movement_plan();
@@ -279,25 +288,14 @@ async fn process_packet(
 
     drop(client_state);
 
-    if let Some(plan) = pending_metadata_plan {
-        broadcast_metadata(&plan, server_state).await;
-    }
-
-    if let Some(plan) = pending_movement_plan {
-        broadcast_movement(&plan, server_state).await;
-    }
-
-    if let Some(plan) = pending_swing_plan {
-        broadcast_swing(&plan, server_state).await;
-    }
-
-    if let Some(plan) = pending_chat_plan {
-        broadcast_chat(&plan, server_state).await;
-    }
-
-    if let Some(plan) = pending_private_message_plan {
-        broadcast_private_message(&plan, server_state).await;
-    }
+    broadcast_pending_plans(
+        server_state,
+        pending_metadata_plan,
+        pending_movement_plan,
+        pending_swing_plan,
+        pending_chat_plan,
+        pending_private_message_plan,
+    );
 
     if let Some(session_id) = join_session_id {
         send_join_visibility(
@@ -308,49 +306,67 @@ async fn process_packet(
             broadcast_tx,
         )
         .await?;
-        broadcast_join_message(server_state, session_id).await;
+        broadcast_join_message(server_state, session_id);
     }
 
     client_data
-        .enable_keep_alive_if_needed(async { server_state.read().await.keep_alive_interval() })
+        .enable_keep_alive_if_needed(async { server_state.keep_alive_interval() })
         .await;
 
     Ok(())
 }
 
-async fn broadcast_join_message(
-    server_state: &Arc<RwLock<ServerState>>,
-    session_id: LobbySessionId,
+fn broadcast_pending_plans(
+    server_state: &Arc<ServerState>,
+    metadata: Option<LobbyMetadataPlan>,
+    movement: Option<LobbyMovementPlan>,
+    swing: Option<LobbySwingPlan>,
+    chat: Option<LobbyChatPlan>,
+    private_message: Option<LobbyPrivateMessagePlan>,
 ) {
-    let server_state_guard = server_state.read().await;
+    if let Some(plan) = metadata {
+        broadcast_metadata(&plan, server_state);
+    }
+    if let Some(plan) = movement {
+        broadcast_movement(&plan, server_state);
+    }
+    if let Some(plan) = swing {
+        broadcast_swing(&plan, server_state);
+    }
+    if let Some(plan) = chat {
+        broadcast_chat(&plan, server_state);
+    }
+    if let Some(plan) = private_message {
+        broadcast_private_message(&plan, server_state);
+    }
+}
+
+fn broadcast_join_message(server_state: &Arc<ServerState>, session_id: LobbySessionId) {
+    let server_state_guard: &ServerState = server_state;
     let Some(plan) = server_state_guard.plan_lobby_join_message(session_id) else {
         return;
     };
-    broadcast_lifecycle_message_with_guard(&server_state_guard, &plan);
-    drop(server_state_guard);
+    broadcast_lifecycle_message_with_guard(server_state_guard, &plan);
 }
 
 async fn send_join_visibility(
     client_data: &ClientData,
-    server_state: &Arc<RwLock<ServerState>>,
+    server_state: &Arc<ServerState>,
     session_id: LobbySessionId,
     newcomer_version: ProtocolVersion,
     broadcast_tx: &mpsc::Sender<RawPacket>,
 ) -> Result<(), PacketProcessingError> {
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let Some(join_plan) = server_state_guard.plan_lobby_join(session_id) else {
         return Ok(());
     };
     let npc_spawn_plan = server_state_guard.plan_lobby_npc_spawn();
-    let senders =
-        server_state_guard.collect_lobby_broadcast_senders(&join_plan.existing_recipients);
-    drop(server_state_guard);
 
     let newcomer_packets = join_visibility_packets_for_newcomer(&join_plan, newcomer_version);
     let newcomer_packet_count = newcomer_packets.len();
     for packet in newcomer_packets {
         match packet.encode_packet(newcomer_version) {
-            Ok(raw_packet) => client_data.write_packet(raw_packet).await?,
+            Ok(raw_packet) => client_data.queue_packet(&raw_packet).await?,
             Err(err) => {
                 warn!(
                     "Failed to encode join visibility packet for newcomer version {}: {}",
@@ -364,7 +380,7 @@ async fn send_join_visibility(
     if let Some(npc_spawn_plan) = npc_spawn_plan {
         for packet in npc_spawn_packets_for_join(&npc_spawn_plan, newcomer_version) {
             match packet.encode_packet(newcomer_version) {
-                Ok(raw_packet) => client_data.write_packet(raw_packet).await?,
+                Ok(raw_packet) => client_data.queue_packet(&raw_packet).await?,
                 Err(err) => {
                     warn!(
                         "Failed to encode NPC spawn packet for newcomer version {}: {}",
@@ -377,31 +393,13 @@ async fn send_join_visibility(
 
         schedule_delayed_npc_tab_list_removal(broadcast_tx, &npc_spawn_plan, newcomer_version);
     }
+    client_data.flush().await?;
 
-    let broadcast_batches = join_visibility_batches_for_existing(&join_plan);
-    let mut broadcast_count = 0usize;
-    for batch in broadcast_batches {
-        let version = batch.recipient.protocol_version;
-        let sid = batch.recipient.session_id;
-        if let Some(sender) = senders.get(&sid) {
-            for packet in batch.packets {
-                match packet.encode_packet(version) {
-                    Ok(raw_packet) => {
-                        queue_broadcast_packet(sender, raw_packet, "join visibility");
-                        broadcast_count += 1;
-                    }
-                    Err(err) => {
-                        warn!(
-                            "Failed to encode join visibility broadcast packet for session {:?} version {}: {}",
-                            sid,
-                            version.humanize(),
-                            err
-                        );
-                    }
-                }
-            }
-        }
-    }
+    let buckets =
+        server_state.bucket_lobby_broadcast_senders_by_version(&join_plan.existing_recipients);
+    let broadcast_count = queue_version_bucketed_packets(&buckets, "join visibility", |version| {
+        join_visibility_packets_for_existing(&join_plan, version)
+    });
 
     debug!(
         "Join visibility: sent {} packets to newcomer ({} existing players), broadcast {} packets to {} existing clients for entity id {}",
@@ -450,61 +448,74 @@ fn schedule_delayed_npc_tab_list_removal(
     }
 }
 
-async fn broadcast_movement(plan: &LobbyMovementPlan, server_state: &Arc<RwLock<ServerState>>) {
-    if plan.recipients.is_empty() {
-        return;
+fn broadcast_movement(plan: &LobbyMovementPlan, server_state: &Arc<ServerState>) {
+    let buckets = server_state.lobby_visible_broadcast_buckets();
+    for bucket in buckets.iter() {
+        let version = bucket.protocol_version;
+        let packets = if plan.absolute_sync {
+            movement_sync_packets_inline(version, plan.moving_entity_id, plan.current_position)
+        } else {
+            movement_visibility_packets_inline(
+                version,
+                plan.moving_entity_id,
+                plan.previous_position,
+                plan.current_position,
+            )
+        };
+        for packet in packets {
+            let raw_packet = match packet.encode_packet(version) {
+                Ok(raw_packet) => raw_packet,
+                Err(err) => {
+                    warn!(
+                        "Failed to encode movement broadcast packet for version {}: {}",
+                        version.humanize(),
+                        err
+                    );
+                    continue;
+                }
+            };
+            for target in &bucket.targets {
+                if target.session_id != plan.moving_session_id {
+                    queue_broadcast_packet(&target.sender, raw_packet.clone(), "movement");
+                }
+            }
+        }
     }
-
-    let server_state_guard = server_state.read().await;
-    let buckets = server_state_guard.bucket_lobby_broadcast_senders_by_version(&plan.recipients);
-    drop(server_state_guard);
-
-    queue_version_bucketed_packets(&buckets, "movement", |version| {
-        movement_visibility_packets_inline(
-            version,
-            plan.moving_entity_id,
-            plan.previous_position,
-            plan.current_position,
-        )
-    });
 }
 
-async fn broadcast_metadata(plan: &LobbyMetadataPlan, server_state: &Arc<RwLock<ServerState>>) {
+fn broadcast_metadata(plan: &LobbyMetadataPlan, server_state: &Arc<ServerState>) {
     if plan.recipients.is_empty() {
         return;
     }
 
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let buckets = server_state_guard.bucket_lobby_broadcast_senders_by_version(&plan.recipients);
-    drop(server_state_guard);
 
     queue_version_bucketed_packets(&buckets, "metadata", |_| {
         metadata_visibility_packets_inline(plan)
     });
 }
 
-async fn broadcast_swing(plan: &LobbySwingPlan, server_state: &Arc<RwLock<ServerState>>) {
+fn broadcast_swing(plan: &LobbySwingPlan, server_state: &Arc<ServerState>) {
     if plan.recipients.is_empty() {
         return;
     }
 
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let buckets = server_state_guard.bucket_lobby_broadcast_senders_by_version(&plan.recipients);
-    drop(server_state_guard);
 
     queue_version_bucketed_packets(&buckets, "swing", |version| {
         swing_visibility_packets_inline(plan.swinging_entity_id, version)
     });
 }
 
-async fn broadcast_chat(plan: &LobbyChatPlan, server_state: &Arc<RwLock<ServerState>>) {
+fn broadcast_chat(plan: &LobbyChatPlan, server_state: &Arc<ServerState>) {
     if plan.recipients.is_empty() {
         return;
     }
 
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let buckets = server_state_guard.bucket_lobby_broadcast_senders_by_version(&plan.recipients);
-    drop(server_state_guard);
 
     let component = chat_component_for_plan(plan);
     queue_version_bucketed_packets(&buckets, "chat", |version| {
@@ -512,10 +523,7 @@ async fn broadcast_chat(plan: &LobbyChatPlan, server_state: &Arc<RwLock<ServerSt
     });
 }
 
-async fn broadcast_private_message(
-    plan: &LobbyPrivateMessagePlan,
-    server_state: &Arc<RwLock<ServerState>>,
-) {
+fn broadcast_private_message(plan: &LobbyPrivateMessagePlan, server_state: &Arc<ServerState>) {
     let packets = private_message_packets_for_plan(plan);
     if packets.is_empty() {
         return;
@@ -525,9 +533,8 @@ async fn broadcast_private_message(
         .iter()
         .map(|(recipient, _)| recipient.clone())
         .collect::<Vec<_>>();
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let senders = server_state_guard.collect_lobby_broadcast_senders(&recipients);
-    drop(server_state_guard);
 
     for (recipient, packet) in packets {
         if let Some(sender) = senders.get(&recipient.session_id) {
@@ -568,10 +575,12 @@ fn queue_version_bucketed_packets<F, I>(
     buckets: &HashMap<ProtocolVersion, Vec<mpsc::Sender<RawPacket>>>,
     context: &str,
     build_packets: F,
-) where
+) -> usize
+where
     F: Fn(ProtocolVersion) -> I,
     I: IntoIterator<Item = PacketRegistry>,
 {
+    let mut queued = 0usize;
     for (version, bucket_senders) in buckets {
         let version = *version;
         for packet in build_packets(version) {
@@ -580,6 +589,7 @@ fn queue_version_bucketed_packets<F, I>(
                     for sender in bucket_senders {
                         queue_broadcast_packet(sender, raw_packet.clone(), context);
                     }
+                    queued += bucket_senders.len();
                 }
                 Err(err) => {
                     warn!(
@@ -591,6 +601,7 @@ fn queue_version_bucketed_packets<F, I>(
             }
         }
     }
+    queued
 }
 
 fn queue_broadcast_packet(sender: &mpsc::Sender<RawPacket>, raw_packet: RawPacket, context: &str) {
@@ -608,7 +619,7 @@ fn queue_broadcast_packet(sender: &mpsc::Sender<RawPacket>, raw_packet: RawPacke
 #[allow(clippy::too_many_arguments)]
 async fn read(
     client_data: &ClientData,
-    server_state: &Arc<RwLock<ServerState>>,
+    server_state: &Arc<ServerState>,
     was_in_play_state: &mut bool,
     broadcast_tx: &mpsc::Sender<RawPacket>,
     broadcast_rx: &mut mpsc::Receiver<RawPacket>,
@@ -634,17 +645,40 @@ async fn read(
             refresh_scoreboard(client_data, server_state, last_scoreboard_render).await?;
         }
         Some(raw_packet) = broadcast_rx.recv() => {
-            client_data.write_packet(raw_packet).await?;
+            write_broadcast_burst(client_data, raw_packet, broadcast_rx).await?;
         }
     }
     Ok(())
 }
 
-async fn configured_scoreboard_interval(
-    server_state: &Arc<RwLock<ServerState>>,
-) -> Option<Interval> {
+/// Upper bound on broadcast packets coalesced into one socket write, so a busy
+/// lobby cannot starve this connection's inbound reads.
+const MAX_BROADCAST_BURST: usize = 256;
+
+/// Writes `first` plus whatever else is already waiting in the broadcast queue
+/// with a single flush, instead of one syscall per broadcast packet.
+async fn write_broadcast_burst(
+    client_data: &ClientData,
+    first: RawPacket,
+    broadcast_rx: &mut mpsc::Receiver<RawPacket>,
+) -> Result<(), PacketStreamError> {
+    let mut stream = client_data.stream().await;
+    let burst = async {
+        stream.queue_packet(&first).await?;
+        for _ in 1..MAX_BROADCAST_BURST {
+            let Ok(raw_packet) = broadcast_rx.try_recv() else {
+                break;
+            };
+            stream.queue_packet(&raw_packet).await?;
+        }
+        stream.flush().await
+    };
+    crate::server::client_data::with_write_timeout(burst).await
+}
+
+fn configured_scoreboard_interval(server_state: &Arc<ServerState>) -> Option<Interval> {
     let (interval, lobby_enabled) = {
-        let server_state_guard = server_state.read().await;
+        let server_state_guard: &ServerState = server_state;
         (
             server_state_guard.scoreboard()?.update_interval(),
             server_state_guard.lobby_enabled(),
@@ -658,9 +692,9 @@ async fn configured_scoreboard_interval(
     Some(interval)
 }
 
-async fn scoreboard_broadcast_task(server_state: Arc<RwLock<ServerState>>) {
+async fn scoreboard_broadcast_task(server_state: Arc<ServerState>) {
     let (tick_duration, enabled) = {
-        let guard = server_state.read().await;
+        let guard: &ServerState = &server_state;
         let Some(scoreboard) = guard.scoreboard() else {
             return;
         };
@@ -678,7 +712,7 @@ async fn scoreboard_broadcast_task(server_state: Arc<RwLock<ServerState>>) {
 
     loop {
         interval.tick().await;
-        let guard = server_state.read().await;
+        let guard: &ServerState = &server_state;
         let Some(scoreboard) = guard.scoreboard() else {
             continue;
         };
@@ -753,7 +787,6 @@ async fn scoreboard_broadcast_task(server_state: Arc<RwLock<ServerState>>) {
             }
             next_renders.insert(snap.session_id, rendered);
         }
-        drop(guard);
         last_renders = next_renders;
         last_population = Some((online, max_players));
     }
@@ -769,7 +802,7 @@ async fn scoreboard_interval_tick(interval: &mut Option<Interval>) {
 
 async fn refresh_scoreboard(
     client_data: &ClientData,
-    server_state: &Arc<RwLock<ServerState>>,
+    server_state: &Arc<ServerState>,
     last_scoreboard_render: &mut Option<RenderedScoreboard>,
 ) -> Result<(), PacketProcessingError> {
     let client_state = client_data.client().await;
@@ -777,7 +810,7 @@ async fn refresh_scoreboard(
         return Ok(());
     }
     let protocol_version = client_state.protocol_version();
-    let server_state_guard = server_state.read().await;
+    let server_state_guard: &ServerState = server_state;
     let Some(scoreboard) = server_state_guard.scoreboard() else {
         return Ok(());
     };
@@ -791,7 +824,6 @@ async fn refresh_scoreboard(
     let rendered = scoreboard
         .render(&placeholders)
         .map_err(|err| PacketProcessingError::Custom(err.to_string()))?;
-    drop(server_state_guard);
     if last_scoreboard_render.is_none() {
         *last_scoreboard_render = Some(rendered);
         return Ok(());
@@ -803,19 +835,20 @@ async fn refresh_scoreboard(
     *last_scoreboard_render = Some(rendered);
     drop(client_state);
 
-    for packet in packets {
-        let raw_packet = packet.encode_packet(protocol_version)?;
-        client_data.write_packet(raw_packet).await?;
-    }
+    let raw_packets = packets
+        .into_iter()
+        .map(|packet| packet.encode_packet(protocol_version))
+        .collect::<Result<Vec<_>, _>>()?;
+    client_data.write_packets(raw_packets).await?;
     Ok(())
 }
 
-async fn handle_client(socket: TcpStream, server_state: Arc<RwLock<ServerState>>) {
+async fn handle_client(socket: TcpStream, server_state: Arc<ServerState>) {
     let (broadcast_tx, mut broadcast_rx) =
         mpsc::channel::<RawPacket>(LOBBY_BROADCAST_QUEUE_CAPACITY);
     let client_data = ClientData::new(socket);
     let mut was_in_play_state = false;
-    let mut scoreboard_interval = configured_scoreboard_interval(&server_state).await;
+    let mut scoreboard_interval = configured_scoreboard_interval(&server_state);
     let mut last_scoreboard_render = None;
     let mut idle_deadline = Instant::now() + CLIENT_IDLE_TIMEOUT;
 
@@ -856,7 +889,7 @@ async fn handle_client(socket: TcpStream, server_state: Arc<RwLock<ServerState>>
     drop(client_state);
 
     {
-        let server_state_guard = server_state.read().await;
+        let server_state_guard: &ServerState = &server_state;
         if server_state_guard.lobby_enabled() {
             // Always unregister so a session registered during the configuration
             // phase (configuration.rs registers before the play transition) is
@@ -868,41 +901,25 @@ async fn handle_client(socket: TcpStream, server_state: Arc<RwLock<ServerState>>
                 server_state_guard.unregister_lobby_session_with_leave_plan(lobby_session_id)
                 && was_in_play_state
             {
-                let batches = leave_visibility_batches(&plan);
-                let senders = server_state_guard.collect_lobby_broadcast_senders(&plan.recipients);
-
-                let batch_count = batches.len();
-                let mut sent = 0usize;
-                for batch in batches {
-                    let session_id = batch.recipient.session_id;
-                    let version = batch.recipient.protocol_version;
-                    if let Some(sender) = senders.get(&session_id) {
-                        for packet in batch.packets {
-                            match packet.encode_packet(version) {
-                                Ok(raw_packet) => {
-                                    queue_broadcast_packet(sender, raw_packet, "leave visibility");
-                                    sent += 1;
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        "Failed to encode leave visibility packet for session {:?} version {}: {}",
-                                        session_id,
-                                        version.humanize(),
-                                        err
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+                let buckets =
+                    server_state_guard.bucket_lobby_broadcast_senders_by_version(&plan.recipients);
+                let sent =
+                    queue_version_bucketed_packets(&buckets, "leave visibility", |version| {
+                        leave_visibility_packets(
+                            version,
+                            plan.departed_uuid,
+                            &plan.departed_username,
+                            plan.departed_entity_id,
+                        )
+                    });
                 debug!(
                     "Sent {} lobby leave visibility packets across {} recipients for entity id {}",
                     sent,
-                    batch_count,
+                    plan.recipients.len(),
                     plan.departed_entity_id.get()
                 );
                 if let Some(message_plan) = server_state_guard.plan_lobby_leave_message(&plan) {
-                    broadcast_lifecycle_message_with_guard(&server_state_guard, &message_plan);
+                    broadcast_lifecycle_message_with_guard(server_state_guard, &message_plan);
                 }
             }
         } else if was_in_play_state {

@@ -275,7 +275,7 @@ impl ClientState {
         self.pending_lobby_metadata_plan.take()
     }
 
-    pub fn set_pending_movement_plan(&mut self, plan: LobbyMovementPlan) {
+    pub const fn set_pending_movement_plan(&mut self, plan: LobbyMovementPlan) {
         self.pending_lobby_movement_plan = Some(plan);
     }
 

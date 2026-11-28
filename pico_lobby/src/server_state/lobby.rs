@@ -101,9 +101,19 @@ pub struct LobbySession {
     pub crouching: bool,
     pub chat_visibility: ChatVisibility,
     pub players_visible: bool,
+    /// Relative movement updates broadcast since the last absolute one; see
+    /// [`MOVEMENT_ABSOLUTE_SYNC_INTERVAL`].
+    pub movement_updates_since_sync: u8,
     #[allow(dead_code)]
     pub lifecycle: LobbySessionLifecycle,
 }
+
+/// Every this many movement updates of a player, observers receive an absolute
+/// position instead of a relative delta. Broadcasts are best-effort and dropped
+/// for clients that fall behind; since deltas are relative, a single dropped
+/// delta would otherwise leave that observer's view of the player permanently
+/// offset. Movement is throttled to 20 updates/s, so drift heals within ~1 s.
+pub const MOVEMENT_ABSOLUTE_SYNC_INTERVAL: u8 = 20;
 
 impl LobbySession {
     pub fn new(
@@ -124,6 +134,7 @@ impl LobbySession {
             crouching: false,
             chat_visibility: ChatVisibility::Unknown,
             players_visible: true,
+            movement_updates_since_sync: 0,
             lifecycle: LobbySessionLifecycle::Joined,
         }
     }
@@ -252,7 +263,8 @@ pub struct LobbyMovementPlan {
     pub moving_entity_id: EntityId,
     pub previous_position: LobbyPosition,
     pub current_position: LobbyPosition,
-    pub recipients: Vec<LobbyRecipient>,
+    /// Send an absolute position rather than a delta (periodic resync).
+    pub absolute_sync: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,20 +543,25 @@ impl LobbyState {
     ) -> Option<LobbyMovementPlan> {
         let session_id = *self.entity_to_session.get(&entity_id)?;
         let uuid = self.session_to_uuid.get(&session_id)?;
-        let (moving_session_id, previous_position) = {
-            let session = self.sessions_by_uuid.get_mut(uuid)?;
-            let previous_position = session.position;
-            session.position = position;
-            (session.session_id, previous_position)
-        };
+        let session = self.sessions_by_uuid.get_mut(uuid)?;
+        let previous_position = session.position;
+        session.position = position;
+        session.movement_updates_since_sync = session.movement_updates_since_sync.saturating_add(1);
+        let absolute_sync = session.movement_updates_since_sync >= MOVEMENT_ABSOLUTE_SYNC_INTERVAL;
+        if absolute_sync {
+            session.movement_updates_since_sync = 0;
+        }
 
-        let recipients = self.plan_recipients(Some(moving_session_id));
+        // Recipients are not collected here: the broadcast fans out over the
+        // pre-built visible-recipient snapshot (see
+        // `ServerState::lobby_visible_broadcast_buckets`), so the hot movement
+        // path does no per-recipient work while holding the lobby lock.
         Some(LobbyMovementPlan {
-            moving_session_id,
+            moving_session_id: session.session_id,
             moving_entity_id: entity_id,
             previous_position,
             current_position: position,
-            recipients,
+            absolute_sync,
         })
     }
 
@@ -1399,15 +1416,8 @@ mod tests {
         assert_eq!(plan.moving_session_id, moving.session_id);
         assert_eq!(plan.moving_entity_id, moving.entity_id);
         assert_eq!(plan.current_position, new_position);
-        assert_eq!(
-            plan.recipients,
-            vec![LobbyRecipient {
-                session_id: recipient.session_id,
-                uuid: recipient.uuid,
-                entity_id: recipient.entity_id,
-                protocol_version: ProtocolVersion::V1_20_5,
-            }]
-        );
+        assert!(!plan.absolute_sync);
+        assert_ne!(plan.moving_session_id, recipient.session_id);
         assert_eq!(
             state
                 .session_by_entity_id(moving.entity_id)
@@ -1415,6 +1425,27 @@ mod tests {
                 .position,
             new_position
         );
+    }
+
+    #[test]
+    fn movement_plan_periodically_requests_absolute_sync() {
+        let mut state = LobbyState::new();
+        let moving = state.insert(session(Uuid::from_u128(1), "moving"));
+        let flags = (1..=u32::from(MOVEMENT_ABSOLUTE_SYNC_INTERVAL) * 2)
+            .map(|step| {
+                state
+                    .update_position_with_movement_plan(
+                        moving.entity_id,
+                        LobbyPosition::new(f64::from(step), 0.0, 0.0, 0.0, 0.0),
+                    )
+                    .unwrap()
+                    .absolute_sync
+            })
+            .collect::<Vec<_>>();
+        let interval = usize::from(MOVEMENT_ABSOLUTE_SYNC_INTERVAL);
+        assert_eq!(flags.iter().filter(|flag| **flag).count(), 2);
+        assert!(flags[interval - 1]);
+        assert!(flags[interval * 2 - 1]);
     }
 
     #[test]

@@ -19,6 +19,18 @@ use tokio::time::Instant;
 /// `TimedOut` error is treated as a disconnect by the connection loop.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+pub async fn with_write_timeout(
+    write: impl Future<Output = Result<(), PacketStreamError>>,
+) -> Result<(), PacketStreamError> {
+    match tokio::time::timeout(WRITE_TIMEOUT, write).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(PacketStreamError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out writing packet to client",
+        ))),
+    }
+}
+
 pub struct ClientData {
     client_state: Mutex<ClientState>,
     packet_stream: Mutex<PacketStream<TcpStream>>,
@@ -55,15 +67,38 @@ impl ClientData {
         self.packet_stream.lock().await
     }
 
+    /// Writes a packet and flushes it, together with anything queued before it.
     pub async fn write_packet(&self, raw_packet: RawPacket) -> Result<(), PacketStreamError> {
         let mut stream = self.stream().await;
-        match tokio::time::timeout(WRITE_TIMEOUT, stream.write_packet(raw_packet)).await {
-            Ok(result) => result,
-            Err(_elapsed) => Err(PacketStreamError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out writing packet to client",
-            ))),
-        }
+        with_write_timeout(stream.write_packet(raw_packet)).await
+    }
+
+    /// Queues a packet without flushing. Frames are coalesced so a batch costs
+    /// one socket write instead of one per packet; call [`Self::flush`] once the
+    /// batch is complete.
+    pub async fn queue_packet(&self, raw_packet: &RawPacket) -> Result<(), PacketStreamError> {
+        let mut stream = self.stream().await;
+        with_write_timeout(stream.queue_packet(raw_packet)).await
+    }
+
+    /// Queues several packets under a single stream lock, then flushes.
+    pub async fn write_packets(
+        &self,
+        raw_packets: impl IntoIterator<Item = RawPacket>,
+    ) -> Result<(), PacketStreamError> {
+        let mut stream = self.stream().await;
+        with_write_timeout(async {
+            for raw_packet in raw_packets {
+                stream.queue_packet(&raw_packet).await?;
+            }
+            stream.flush().await
+        })
+        .await
+    }
+
+    pub async fn flush(&self) -> Result<(), PacketStreamError> {
+        let mut stream = self.stream().await;
+        with_write_timeout(stream.flush()).await
     }
 
     pub async fn read_packet(&self) -> Result<RawPacket, PacketStreamError> {
@@ -71,7 +106,11 @@ impl ClientData {
     }
 
     pub async fn shutdown(&self) -> Result<(), PacketStreamError> {
-        self.stream().await.get_stream().shutdown().await?;
+        let mut stream = self.stream().await;
+        // Best effort: deliver anything still queued before closing.
+        let _ = with_write_timeout(stream.flush()).await;
+        stream.get_stream().shutdown().await?;
+        drop(stream);
         self.interval().await.clear_interval().await;
         Ok(())
     }
