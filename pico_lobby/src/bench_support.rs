@@ -705,14 +705,7 @@ pub fn status_response(version: ProtocolVersion) -> usize {
 
 /// Builds the 27-slot selector menu state for `version` (each open/resync).
 pub fn selector_menu_open(version: ProtocolVersion) -> usize {
-    let server_state = &*JOIN_SERVER_STATE;
-    let selector = server_state.lobby_selector().expect("selector configured");
-    let state = crate::server_state::build_selector_menu(
-        1,
-        server_state.lobby_destinations(),
-        selector.filler(),
-        version,
-    );
+    let state = JOIN_SERVER_STATE.selector_menu(1, version);
     state.slots.len() + state.slot_map.len()
 }
 

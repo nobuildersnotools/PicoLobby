@@ -2,6 +2,7 @@ pub mod batch;
 pub mod chunk_packet_cache;
 mod client_data;
 pub mod client_state;
+pub mod config_packet_cache;
 mod controllable_interval;
 pub mod game_mode;
 pub mod game_profile;

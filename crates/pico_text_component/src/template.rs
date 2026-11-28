@@ -32,6 +32,16 @@ enum Segment {
     Placeholder(usize),
 }
 
+impl Default for MiniMessageTemplate {
+    /// The empty template, identical to parsing `""`.
+    fn default() -> Self {
+        Self {
+            leaves: Vec::new(),
+            static_component: Some(Component::default()),
+        }
+    }
+}
+
 impl MiniMessageTemplate {
     /// Parses `input` once. `placeholders` lists the literal tokens (for
     /// example `"{player}"`) that become substitution slots; the index of a
@@ -206,6 +216,14 @@ mod tests {
         assert_eq!(rendered.extra.len(), 1);
         assert_eq!(rendered.extra[0].text, "Hi <red>Bob &amp; {online}!");
         assert_eq!(rendered.extra[0].color.as_deref(), Some("gray"));
+    }
+
+    #[test]
+    fn default_matches_empty_input() {
+        assert_eq!(
+            MiniMessageTemplate::default(),
+            MiniMessageTemplate::parse("", &TOKENS).unwrap()
+        );
     }
 
     #[test]

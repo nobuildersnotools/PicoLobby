@@ -8,8 +8,8 @@ use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::PacketRegistry;
 use crate::server_brand::SERVER_BRAND;
 use crate::server_state::{
-    ConfigPlaceholders, RenderedScoreboard, Scoreboard, ScoreboardPlaceholders, ServerCommand,
-    ServerState, TabList, Title, TitleType,
+    ConfigPlaceholders, LobbyHotbarItem, RenderedScoreboard, Scoreboard, ScoreboardPlaceholders,
+    ServerCommand, ServerState, TabList, Title, TitleType,
 };
 use minecraft_packets::configuration::acknowledge_finish_configuration_packet::AcknowledgeConfigurationPacket;
 use minecraft_packets::login::Property;
@@ -282,7 +282,7 @@ pub fn send_play_packets(
     batch.queue(|| PacketRegistry::SynchronizePlayerPosition(packet));
 
     if protocol_version.is_after_inclusive(ProtocolVersion::V1_13) {
-        send_commands_packet(batch, protocol_version, server_state);
+        send_commands_packet(batch, protocol_version, server_state)?;
     }
 
     // The brand is not visible for clients prior to 1.13, no need to send it
@@ -293,16 +293,17 @@ pub fn send_play_packets(
     }
 
     let username = client_state.get_username();
+    // Read the online count once (after registration) for every template.
     let placeholders = server_state.config_placeholders(&username);
 
-    send_welcome_message(batch, server_state, protocol_version, &placeholders)?;
+    send_welcome_message(batch, server_state, protocol_version, &placeholders);
 
     let ticks = server_state.time_world_ticks();
     let lock_time = server_state.is_time_locked();
     let packet = UpdateTimePacket::new(ticks, !lock_time);
     batch.queue(|| PacketRegistry::UpdateTime(packet));
 
-    send_scoreboard_packets(batch, client_state, server_state)?;
+    send_scoreboard_packets(batch, client_state, server_state, &placeholders);
 
     send_visual_packets(
         batch,
@@ -310,7 +311,7 @@ pub fn send_play_packets(
         server_state,
         protocol_version,
         &placeholders,
-    )?;
+    );
 
     let (center_chunk, chunk_packets) = chunk_packets;
 
@@ -328,8 +329,8 @@ pub fn send_play_packets(
     // Send Chunk Data and Update Light
     batch.chain_raw_packet_cache(chunk_packets);
 
-    send_selector_item_packet(batch, client_state, server_state);
-    send_visibility_toggle_item_packet(batch, client_state, server_state);
+    send_selector_item_packet(batch, client_state, server_state)?;
+    send_visibility_toggle_item_packet(batch, client_state, server_state)?;
 
     finish_play_state(client_state);
 
@@ -342,17 +343,16 @@ fn send_visual_packets(
     server_state: &ServerState,
     protocol_version: ProtocolVersion,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
+) {
     if protocol_version.is_after_inclusive(ProtocolVersion::V1_8) {
-        send_action_bar_packet(batch, server_state, protocol_version, placeholders)?;
+        send_action_bar_packet(batch, server_state, protocol_version, placeholders);
         send_skin_packets(batch, client_state, server_state);
-        send_tab_list_packets(batch, server_state, placeholders)?;
-        send_title_text_packets(batch, server_state, protocol_version, placeholders)?;
+        send_tab_list_packets(batch, server_state, placeholders);
+        send_title_text_packets(batch, server_state, protocol_version, placeholders);
     }
     if protocol_version.is_after_inclusive(ProtocolVersion::V1_9) {
-        send_boss_bar_packets(batch, server_state, placeholders)?;
+        send_boss_bar_packets(batch, server_state, placeholders);
     }
-    Ok(())
 }
 
 fn send_welcome_message(
@@ -360,14 +360,10 @@ fn send_welcome_message(
     server_state: &ServerState,
     protocol_version: ProtocolVersion,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
-    if let Some(component) = server_state
-        .welcome_message(placeholders)
-        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?
-    {
+) {
+    if let Some(component) = server_state.welcome_message(placeholders) {
         send_message(batch, &component, protocol_version);
     }
-    Ok(())
 }
 
 fn finish_play_state(client_state: &mut ClientState) {
@@ -411,24 +407,26 @@ fn send_scoreboard_packets(
     batch: &mut Batch<PacketRegistry>,
     client_state: &ClientState,
     server_state: &ServerState,
-) -> Result<(), PacketHandlerError> {
-    for packet in build_scoreboard_packets(client_state, server_state)? {
-        batch.queue(move || packet);
+    placeholders: &ScoreboardPlaceholders<'_>,
+) {
+    let packets = build_scoreboard_packets(client_state, server_state, placeholders);
+    if !packets.is_empty() {
+        batch.chain_iter(packets);
     }
-    Ok(())
 }
 
 pub fn build_scoreboard_packets(
     client_state: &ClientState,
     server_state: &ServerState,
-) -> Result<Vec<PacketRegistry>, PacketHandlerError> {
+    placeholders: &ScoreboardPlaceholders<'_>,
+) -> Vec<PacketRegistry> {
     let Some(scoreboard) = server_state.scoreboard() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     build_scoreboard_packets_with_mode(
         client_state,
-        server_state,
         scoreboard,
+        placeholders,
         ScoreboardPacketMode::Create,
     )
 }
@@ -448,25 +446,19 @@ enum ScoreboardPacketMode {
 
 fn build_scoreboard_packets_with_mode(
     client_state: &ClientState,
-    server_state: &ServerState,
     scoreboard: &Scoreboard,
+    placeholders: &ScoreboardPlaceholders<'_>,
     mode: ScoreboardPacketMode,
-) -> Result<Vec<PacketRegistry>, PacketHandlerError> {
-    let username = client_state.get_username();
-    let placeholders = ScoreboardPlaceholders {
-        player: &username,
-        online: server_state.online_players(),
-        max_players: server_state.max_players(),
-        server: "lobby",
+) -> Vec<PacketRegistry> {
+    let rendered = RenderedScoreboard {
+        title: scoreboard.title_template.render(placeholders),
+        lines: scoreboard
+            .line_templates
+            .iter()
+            .map(|line| line.render(placeholders))
+            .collect(),
     };
-    let rendered = scoreboard
-        .render(&placeholders)
-        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
-    Ok(build_scoreboard_packets_from_rendered(
-        rendered,
-        client_state.protocol_version(),
-        mode,
-    ))
+    build_scoreboard_packets_from_rendered(rendered, client_state.protocol_version(), mode)
 }
 
 fn build_scoreboard_packets_from_rendered(
@@ -631,67 +623,65 @@ fn send_selector_item_packet(
     batch: &mut Batch<PacketRegistry>,
     client_state: &ClientState,
     server_state: &ServerState,
-) {
-    if !server_state.lobby_enabled() {
-        return;
+) -> Result<(), PacketHandlerError> {
+    if !server_state.lobby_enabled() || server_state.lobby_selector().is_none() {
+        return Ok(());
     }
-    let Some(selector) = server_state.lobby_selector() else {
-        return;
-    };
-    let version = client_state.protocol_version();
-    let Some(packet) = selector.build_hotbar_packet(version) else {
-        return;
-    };
-    batch.queue(|| PacketRegistry::SetContainerSlot(packet));
+    let packets = server_state
+        .lobby_hotbar_packets(client_state.protocol_version(), LobbyHotbarItem::Selector)
+        .map_err(PacketHandlerError::Custom)?;
+    if !packets.is_empty() {
+        batch.chain_raw_packet_cache(packets);
+    }
+    Ok(())
 }
 
 fn send_visibility_toggle_item_packet(
     batch: &mut Batch<PacketRegistry>,
     client_state: &ClientState,
     server_state: &ServerState,
-) {
-    if !server_state.lobby_enabled() {
-        return;
+) -> Result<(), PacketHandlerError> {
+    if !server_state.lobby_enabled() || server_state.lobby_visibility_toggle().is_none() {
+        return Ok(());
     }
-    let Some(toggle) = server_state.lobby_visibility_toggle() else {
-        return;
-    };
-    let version = client_state.protocol_version();
     // New players always start with players visible = true.
-    let Some(packet) = toggle.build_hotbar_packet(true, version) else {
-        return;
-    };
-    batch.queue(|| PacketRegistry::SetContainerSlot(packet));
+    let packets = server_state
+        .lobby_hotbar_packets(
+            client_state.protocol_version(),
+            LobbyHotbarItem::VisibilityToggle {
+                players_visible: true,
+            },
+        )
+        .map_err(PacketHandlerError::Custom)?;
+    if !packets.is_empty() {
+        batch.chain_raw_packet_cache(packets);
+    }
+    Ok(())
 }
 
 fn send_tab_list_packets(
     batch: &mut Batch<PacketRegistry>,
     server_state: &ServerState,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
+) {
     if let Some(TabList { header, footer }) = server_state.tab_list() {
-        let header = ServerState::render_config_component(header, placeholders)
-            .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
-        let footer = ServerState::render_config_component(footer, placeholders)
-            .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+        let header = header.render(placeholders);
+        let footer = footer.render(placeholders);
         let packet = TabListPacket::new(&header, &footer);
         batch.queue(|| PacketRegistry::TabList(packet));
     }
-    Ok(())
 }
 
 fn send_boss_bar_packets(
     batch: &mut Batch<PacketRegistry>,
     server_state: &ServerState,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
+) {
     if let Some(boss_bar) = server_state.boss_bar() {
-        let title = ServerState::render_config_component(&boss_bar.title, placeholders)
-            .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+        let title = boss_bar.title.render(placeholders);
         let packet = BossBarPacket::add(&title, boss_bar.health, boss_bar.color, boss_bar.division);
         batch.queue(|| PacketRegistry::BossBar(packet));
     }
-    Ok(())
 }
 
 fn send_title_text_packets(
@@ -699,7 +689,7 @@ fn send_title_text_packets(
     server_state: &ServerState,
     protocol_version: ProtocolVersion,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
+) {
     if let Some(Title {
         content,
         fade_in,
@@ -713,22 +703,18 @@ fn send_title_text_packets(
 
             match content {
                 TitleType::Title(title) => {
-                    let title = ServerState::render_config_component(title, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let title = title.render(placeholders);
                     let title_packet = SetTitleTextPacket::new(&title);
                     batch.queue(|| PacketRegistry::SetTitleText(title_packet));
                 }
                 TitleType::Subtitle(subtitle) => {
-                    let subtitle = ServerState::render_config_component(subtitle, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let subtitle = subtitle.render(placeholders);
                     let subtitle_packet = SetSubtitleTextPacket::new(&subtitle);
                     batch.queue(|| PacketRegistry::SetSubtitleText(subtitle_packet));
                 }
                 TitleType::Both { title, subtitle } => {
-                    let title = ServerState::render_config_component(title, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
-                    let subtitle = ServerState::render_config_component(subtitle, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let title = title.render(placeholders);
+                    let subtitle = subtitle.render(placeholders);
                     let title_packet = SetTitleTextPacket::new(&title);
                     batch.queue(|| PacketRegistry::SetTitleText(title_packet));
                     let subtitle_packet = SetSubtitleTextPacket::new(&subtitle);
@@ -741,22 +727,18 @@ fn send_title_text_packets(
 
             match content {
                 TitleType::Title(title) => {
-                    let title = ServerState::render_config_component(title, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let title = title.render(placeholders);
                     let title_packet = LegacySetTitlePacket::set_title(&title);
                     batch.queue(|| PacketRegistry::LegacySetTitle(title_packet));
                 }
                 TitleType::Subtitle(subtitle) => {
-                    let subtitle = ServerState::render_config_component(subtitle, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let subtitle = subtitle.render(placeholders);
                     let subtitle_packet = LegacySetTitlePacket::set_subtitle(&subtitle);
                     batch.queue(|| PacketRegistry::LegacySetTitle(subtitle_packet));
                 }
                 TitleType::Both { title, subtitle } => {
-                    let title = ServerState::render_config_component(title, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
-                    let subtitle = ServerState::render_config_component(subtitle, placeholders)
-                        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?;
+                    let title = title.render(placeholders);
+                    let subtitle = subtitle.render(placeholders);
                     let title_packet = LegacySetTitlePacket::set_title(&title);
                     batch.queue(|| PacketRegistry::LegacySetTitle(title_packet));
                     let subtitle_packet = LegacySetTitlePacket::set_subtitle(&subtitle);
@@ -765,7 +747,6 @@ fn send_title_text_packets(
             }
         }
     }
-    Ok(())
 }
 
 fn send_action_bar_packet(
@@ -773,11 +754,8 @@ fn send_action_bar_packet(
     server_state: &ServerState,
     protocol_version: ProtocolVersion,
     placeholders: &ConfigPlaceholders<'_>,
-) -> Result<(), PacketHandlerError> {
-    if let Some(action_bar) = server_state
-        .action_bar(placeholders)
-        .map_err(|err| PacketHandlerError::custom(&err.to_string()))?
-    {
+) {
+    if let Some(action_bar) = server_state.action_bar(placeholders) {
         if protocol_version.is_after_inclusive(ProtocolVersion::V1_17) {
             let packet = SetActionBarTextPacket::new(&action_bar);
             batch.queue(|| PacketRegistry::SetActionBarText(packet));
@@ -789,7 +767,6 @@ fn send_action_bar_packet(
             batch.queue(|| PacketRegistry::LegacyChatMessage(packet));
         }
     }
-    Ok(())
 }
 
 fn send_skin_packets(
@@ -845,7 +822,21 @@ fn send_commands_packet(
     batch: &mut Batch<PacketRegistry>,
     protocol_version: ProtocolVersion,
     server_state: &ServerState,
-) {
+) -> Result<(), PacketHandlerError> {
+    // The command tree only depends on the configuration and the version.
+    let packets = server_state
+        .commands_packets(protocol_version, || {
+            build_commands_packet(protocol_version, server_state)
+        })
+        .map_err(PacketHandlerError::Custom)?;
+    batch.chain_raw_packet_cache(packets);
+    Ok(())
+}
+
+fn build_commands_packet(
+    protocol_version: ProtocolVersion,
+    server_state: &ServerState,
+) -> PacketRegistry {
     let mut commands = vec![];
     if let ServerCommand::Enabled { alias } = server_state.server_commands().spawn() {
         commands.push(Command::no_arguments(alias));
@@ -903,8 +894,7 @@ fn send_commands_packet(
             ));
         }
     }
-    let packet = CommandsPacket::new(commands);
-    batch.queue(|| PacketRegistry::Commands(packet));
+    PacketRegistry::Commands(CommandsPacket::new(commands))
 }
 
 impl From<TryFromIntError> for PacketHandlerError {
@@ -1144,7 +1134,8 @@ mod tests {
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
-            OutboundPacket::Registry(PacketRegistry::Commands(_))
+            // Commands tree, from the per-version raw packet cache
+            OutboundPacket::Raw(_)
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
@@ -1261,7 +1252,8 @@ mod tests {
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
-            OutboundPacket::Registry(PacketRegistry::Commands(_))
+            // Commands tree, from the per-version raw packet cache
+            OutboundPacket::Raw(_)
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
@@ -1316,7 +1308,8 @@ mod tests {
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
-            OutboundPacket::Registry(PacketRegistry::Commands(_))
+            // Commands tree, from the per-version raw packet cache
+            OutboundPacket::Raw(_)
         ));
         assert!(matches!(
             batch.next().await.unwrap(),
@@ -1402,20 +1395,59 @@ mod tests {
         builder.build().unwrap()
     }
 
+    async fn collect_raw_play_packets(
+        client_state: &mut ClientState,
+        server_state: &ServerState,
+    ) -> Vec<RawPacket> {
+        let mut batch = Batch::new();
+        send_play_packets(&mut batch, client_state, server_state).unwrap();
+        batch
+            .into_outbound_stream()
+            .filter_map(|packet| async move {
+                match packet {
+                    OutboundPacket::Raw(raw) => Some(raw),
+                    OutboundPacket::Registry(_) => None,
+                }
+            })
+            .collect()
+            .await
+    }
+
+    fn encoded(packet: &PacketRegistry, version: ProtocolVersion) -> Vec<u8> {
+        packet.encode_packet(version).unwrap().bytes().to_vec()
+    }
+
+    fn selector_hotbar_bytes(server_state: &ServerState, version: ProtocolVersion) -> Vec<u8> {
+        let packet = server_state
+            .lobby_selector()
+            .unwrap()
+            .build_hotbar_packet(version)
+            .unwrap();
+        encoded(&PacketRegistry::SetContainerSlot(packet), version)
+    }
+
     #[tokio::test]
     async fn selector_item_is_sent_after_chunks_when_lobby_enabled() {
         let server_state = lobby_server_state_with_selector();
-        let mut client_state =
-            lobby_client(ProtocolVersion::V1_20_5, "TestPlayer", Uuid::from_u128(1));
-        let mut batch = Batch::new();
+        for version in [
+            ProtocolVersion::V1_8,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::latest(),
+        ] {
+            let mut client_state = lobby_client(version, "TestPlayer", Uuid::from_u128(1));
 
-        send_play_packets(&mut batch, &mut client_state, &server_state).unwrap();
+            let raw = collect_raw_play_packets(&mut client_state, &server_state).await;
 
-        let all_packets: Vec<_> = batch.into_stream().collect().await;
-        let has_slot = all_packets
-            .iter()
-            .any(|p| matches!(p, PacketRegistry::SetContainerSlot(_)));
-        assert!(has_slot, "expected SetContainerSlot in play join packets");
+            // The cached hotbar packet is byte-identical to the uncached build
+            // and is the last packet of the join.
+            assert_eq!(
+                raw.last().map(|packet| packet.bytes().to_vec()),
+                Some(selector_hotbar_bytes(&server_state, version)),
+                "{version:?}"
+            );
+            server_state.unregister_lobby_session_with_leave_plan(client_state.lobby_session_id());
+        }
     }
 
     #[tokio::test]
@@ -1423,17 +1455,100 @@ mod tests {
         let server_state = lobby_server_state(); // no selector
         let mut client_state =
             lobby_client(ProtocolVersion::V1_20_5, "TestPlayer", Uuid::from_u128(1));
-        let mut batch = Batch::new();
 
-        send_play_packets(&mut batch, &mut client_state, &server_state).unwrap();
+        let raw = collect_raw_play_packets(&mut client_state, &server_state).await;
 
-        let all_packets: Vec<_> = batch.into_stream().collect().await;
-        let has_slot = all_packets
-            .iter()
-            .any(|p| matches!(p, PacketRegistry::SetContainerSlot(_)));
+        let slot_packet_id = selector_hotbar_bytes(
+            &lobby_server_state_with_selector(),
+            ProtocolVersion::V1_20_5,
+        )[0];
         assert!(
-            !has_slot,
+            raw.iter()
+                .all(|packet| packet.packet_id() != Some(slot_packet_id)),
             "SetContainerSlot should not appear without selector config"
         );
+    }
+
+    #[test]
+    fn cached_commands_packet_matches_uncached_encoding() {
+        let server_state = server_state();
+        for version in [
+            ProtocolVersion::V1_13,
+            ProtocolVersion::V1_19,
+            ProtocolVersion::V1_20_3,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::latest(),
+        ] {
+            for _ in 0..2 {
+                let mut batch = Batch::new();
+                send_commands_packet(&mut batch, version, &server_state).unwrap();
+                let raw: Vec<Vec<u8>> = futures::executor::block_on(
+                    batch
+                        .into_outbound_stream()
+                        .filter_map(|packet| async move {
+                            match packet {
+                                OutboundPacket::Raw(raw) => Some(raw.bytes().to_vec()),
+                                OutboundPacket::Registry(_) => None,
+                            }
+                        })
+                        .collect(),
+                );
+                assert_eq!(
+                    raw,
+                    vec![encoded(
+                        &build_commands_packet(version, &server_state),
+                        version
+                    )],
+                    "{version:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cached_visibility_toggle_packets_match_uncached_encoding() {
+        use crate::configuration::lobby::VisibilityToggleConfig;
+
+        let mut builder = ServerState::builder();
+        builder
+            .set_lobby_enabled(true)
+            .set_lobby_visibility_toggle(Some(VisibilityToggleConfig {
+                slot: 8,
+                item: "minecraft:ender_eye".to_string(),
+                display_name_on: Some("<green>Shown".to_string()),
+                display_name_off: Some("<red>Hidden".to_string()),
+                lore_on: vec!["<gray>Click to hide".to_string()],
+                lore_off: vec!["<gray>Click to show".to_string()],
+                message_on: None,
+                message_off: None,
+            }))
+            .unwrap();
+        let server_state = builder.build().unwrap();
+        let toggle = server_state.lobby_visibility_toggle().unwrap();
+
+        for version in [
+            ProtocolVersion::V1_8,
+            ProtocolVersion::V1_20_5,
+            ProtocolVersion::latest(),
+        ] {
+            for players_visible in [true, false] {
+                let cached = server_state
+                    .lobby_hotbar_packets(
+                        version,
+                        LobbyHotbarItem::VisibilityToggle { players_visible },
+                    )
+                    .unwrap();
+                let expected = encoded(
+                    &PacketRegistry::SetContainerSlot(
+                        toggle
+                            .build_hotbar_packet(players_visible, version)
+                            .unwrap(),
+                    ),
+                    version,
+                );
+                assert_eq!(cached.len(), 1);
+                assert_eq!(cached[0].bytes(), expected.as_slice());
+            }
+        }
     }
 }

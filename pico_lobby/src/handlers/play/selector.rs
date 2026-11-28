@@ -3,7 +3,7 @@ use crate::server::batch::Batch;
 use crate::server::client_state::ClientState;
 use crate::server::packet_handler::{PacketHandler, PacketHandlerError};
 use crate::server::packet_registry::PacketRegistry;
-use crate::server_state::{ServerState, build_selector_menu};
+use crate::server_state::ServerState;
 use minecraft_packets::play::close_container_packet::CloseContainerPacket;
 use minecraft_packets::play::legacy_use_item_packet::LegacyUseItemPacket;
 use minecraft_packets::play::open_screen_packet::OpenScreenPacket;
@@ -91,7 +91,7 @@ fn open_selector_for_selected_slot(
     }
 
     let window_id = client_state.allocate_window_id();
-    let state = build_selector_menu(window_id, destinations, selector.filler(), version);
+    let state = server_state.selector_menu(window_id, version);
 
     let title = selector
         .display_name()
@@ -102,7 +102,7 @@ fn open_selector_for_selected_slot(
     batch.queue(|| PacketRegistry::OpenScreen(open_pkt));
 
     let content_pkt =
-        SetContainerContentPacket::new(window_id, state.state_id, state.slots.clone());
+        SetContainerContentPacket::new(window_id, state.state_id, state.slots.to_vec());
     batch.queue(|| PacketRegistry::SetContainerContent(content_pkt));
 
     client_state.set_open_selector(state);

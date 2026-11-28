@@ -9,10 +9,15 @@ use crate::configuration::scoreboard::ScoreboardConfig;
 use crate::floodgate::FloodgateSettings;
 use crate::server::chunk_packet_cache::ChunkPacketCache;
 use crate::server::client_state::ClientState;
+use crate::server::config_packet_cache::{
+    CachedPacketsResult, KeyedOnceCache, VersionPacketCache, encode_packets,
+};
 use crate::server::game_mode::GameMode;
+use crate::server::packet_registry::PacketRegistry;
 use base64::engine::general_purpose;
 use base64::{Engine, alphabet, engine};
 pub use broadcast_registry::{LobbyBroadcastBucket, LobbyBroadcastRegistry};
+pub use config_template::ConfigTemplate;
 pub use lobby::{
     ChatVisibility, EntityId, LobbyChatPlan, LobbyJoinPlan, LobbyLeavePlan,
     LobbyLifecycleMessagePlan, LobbyMetadataPlan, LobbyMovementPlan, LobbyNpc, LobbyNpcInteraction,
@@ -28,11 +33,14 @@ use net::raw_packet::RawPacket;
 use pico_precomputed_registries::PrecomputedRegistries;
 use pico_structures::prelude::{Schematic, SchematicError, World, WorldLoadingError};
 use pico_text_component::prelude::{Component, MiniMessageError, parse_mini_message};
+#[cfg(test)]
+pub use selector::build_selector_menu;
 pub use selector::{
     LobbyFiller, LobbySelector, LobbyVisibilityToggle, MENU_SIZE, OpenSelectorState, SelectorClick,
-    build_selector_menu,
+    SelectorMenuLayout,
 };
 pub use server_commands::{ServerCommand, ServerCommands};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
@@ -46,6 +54,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 mod broadcast_registry;
+mod config_template;
 mod legacy_items;
 mod lobby;
 mod navigation;
@@ -81,23 +90,25 @@ pub struct Boundaries {
     pub teleport_message: Option<String>,
 }
 
-#[derive(Default)]
 pub struct TabList {
-    pub header: String,
-    pub footer: String,
+    pub header: ConfigTemplate,
+    pub footer: ConfigTemplate,
 }
 
 pub struct BossBar {
-    pub title: String,
+    pub title: ConfigTemplate,
     pub health: f32,
     pub color: BossBarColor,
     pub division: BossBarDivision,
 }
 
 pub enum TitleType {
-    Title(String),
-    Subtitle(String),
-    Both { title: String, subtitle: String },
+    Title(ConfigTemplate),
+    Subtitle(ConfigTemplate),
+    Both {
+        title: ConfigTemplate,
+        subtitle: ConfigTemplate,
+    },
 }
 
 const DEFAULT_KEEP_ALIVE_INTERVAL_SECS: u64 = 15;
@@ -127,8 +138,8 @@ pub struct Title {
 
 #[derive(Clone)]
 pub struct Scoreboard {
-    pub title_template: String,
-    pub line_templates: Vec<String>,
+    pub title_template: ConfigTemplate,
+    pub line_templates: Vec<ConfigTemplate>,
     pub update_interval: Duration,
 }
 
@@ -164,6 +175,7 @@ impl Scoreboard {
         self.update_interval
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn new(config: ScoreboardConfig) -> Result<Self, ServerStateBuilderError> {
         validate_scoreboard_identifier(Self::OBJECTIVE_NAME)?;
         if config.lines.len() > Self::MAX_LINES {
@@ -173,43 +185,35 @@ impl Scoreboard {
             });
         }
 
-        parse_scoreboard_template(&config.title)?;
-        for line in &config.lines {
-            parse_scoreboard_template(line)?;
-        }
+        let title_template = parsed_config_template(&config.title)?;
+        let line_templates = config
+            .lines
+            .iter()
+            .map(|line| parsed_config_template(line))
+            .collect::<Result<_, _>>()?;
 
         Ok(Self {
-            title_template: config.title,
-            line_templates: config.lines,
+            title_template,
+            line_templates,
             update_interval: Duration::from_millis(config.update_interval_ms.max(50)),
         })
     }
 
+    /// Renders the pre-parsed title and lines. Never fails; the `Result` is
+    /// kept for callers that predate pre-parsed templates.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn render(
         &self,
         placeholders: &ScoreboardPlaceholders<'_>,
     ) -> Result<RenderedScoreboard, MiniMessageError> {
-        let (title, line_strings) = self.render_strings(placeholders);
-        let title = parse_mini_message(&title)?;
-        let lines = line_strings
-            .iter()
-            .map(|line| parse_mini_message(line))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(RenderedScoreboard { title, lines })
-    }
-
-    pub fn render_strings(
-        &self,
-        placeholders: &ScoreboardPlaceholders<'_>,
-    ) -> (String, Vec<String>) {
-        (
-            render_scoreboard_template(&self.title_template, placeholders),
-            self.line_templates
+        Ok(RenderedScoreboard {
+            title: self.title_template.render(placeholders),
+            lines: self
+                .line_templates
                 .iter()
-                .map(|line| render_scoreboard_template(line, placeholders))
+                .map(|line| line.render(placeholders))
                 .collect(),
-        )
+        })
     }
 }
 
@@ -281,11 +285,13 @@ pub struct ServerState {
     floodgate: Option<FloodgateSettings>,
     forwarding_mode: ForwardingMode,
     spawn_dimension: Dimension,
-    motd: String,
+    motd: ConfigTemplate,
+    /// Pre-serialized status `description` JSON when the MOTD has no placeholders.
+    status_motd_json: Option<String>,
     time_world: i64,
     lock_time: bool,
     max_players: u32,
-    welcome_message: Option<String>,
+    welcome_message: Option<ConfigTemplate>,
     chat_antispam: ChatAntispamSettings,
     connected_clients: Arc<AtomicU32>,
     lobby_enabled: bool,
@@ -311,11 +317,12 @@ pub struct ServerState {
     tab_list: Option<TabList>,
     fetch_player_skins: bool,
     boss_bar: Option<BossBar>,
-    fav_icon: Option<String>,
+    /// The favicon data URI pre-serialized as a JSON string literal.
+    status_fav_icon_json: Option<String>,
     compression_settings: Option<CompressionSettings>,
     title: Option<Title>,
     scoreboard: Option<Scoreboard>,
-    action_bar: Option<String>,
+    action_bar: Option<ConfigTemplate>,
     reduced_debug_info: bool,
     is_player_listed: bool,
     reply_to_status: bool,
@@ -324,6 +331,20 @@ pub struct ServerState {
     fly: Fly,
     keep_alive_interval_secs: u64,
     server_commands: ServerCommands,
+    /// Encoded command tree per protocol version (config-only content).
+    commands_packet_cache: VersionPacketCache,
+    /// Encoded lobby hotbar item packets per protocol version and item.
+    lobby_hotbar_packet_cache:
+        KeyedOnceCache<(ProtocolVersion, LobbyHotbarItem), CachedPacketsResult>,
+    /// Version-resolved selector menu contents.
+    selector_menu_cache: KeyedOnceCache<ProtocolVersion, Arc<SelectorMenuLayout>>,
+}
+
+/// A lobby hotbar item whose `SetContainerSlot` packet is cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LobbyHotbarItem {
+    Selector,
+    VisibilityToggle { players_visible: bool },
 }
 
 impl ServerState {
@@ -363,19 +384,40 @@ impl ServerState {
         }
     }
 
-    pub fn motd(&self) -> Result<Component, MiniMessageError> {
-        Self::render_config_component(&self.motd, &self.config_placeholders(""))
+    /// Renders the MOTD with an empty `{player}`.
+    #[cfg(test)]
+    pub fn motd(&self) -> Component {
+        self.motd_with_online(self.online_players())
+    }
+
+    fn motd_with_online(&self, online: u32) -> Component {
+        self.motd
+            .render(&self.config_placeholders_with_online("", online))
+    }
+
+    /// The status response `description` JSON (the MOTD serialized through a
+    /// `serde_json::Value`, as the server-list response always did).
+    /// Static MOTDs are serialized once at load.
+    pub fn status_description_json(&self, online: u32) -> Cow<'_, str> {
+        self.status_motd_json.as_deref().map_or_else(
+            || Cow::Owned(status_description_json(&self.motd_with_online(online))),
+            Cow::Borrowed,
+        )
+    }
+
+    /// The favicon data URI serialized as a JSON string literal.
+    pub fn status_fav_icon_json(&self) -> Option<&str> {
+        self.status_fav_icon_json.as_deref()
     }
 
     pub const fn max_players(&self) -> u32 {
         self.max_players
     }
 
-    pub fn welcome_message(
-        &self,
-        placeholders: &ConfigPlaceholders<'_>,
-    ) -> Result<Option<Component>, MiniMessageError> {
-        Self::render_optional_config_component(self.welcome_message.as_deref(), placeholders)
+    pub fn welcome_message(&self, placeholders: &ConfigPlaceholders<'_>) -> Option<Component> {
+        self.welcome_message
+            .as_ref()
+            .map(|template| template.render(placeholders))
     }
 
     /// Returns the current number of connected clients.
@@ -392,9 +434,15 @@ impl ServerState {
     /// Runtime templates deliberately use [`Self::online_players`] directly, so
     /// disabling the public server-list count does not make `{online}` render as
     /// zero in the lobby UI.
+    #[cfg(test)]
     pub fn server_list_online_players(&self) -> u32 {
+        self.server_list_online_players_from(self.online_players())
+    }
+
+    /// Like [`Self::server_list_online_players`], from an already-read count.
+    pub const fn server_list_online_players_from(&self, online: u32) -> u32 {
         if self.show_online_player_count {
-            self.online_players()
+            online
         } else {
             0
         }
@@ -460,10 +508,6 @@ impl ServerState {
         self.boss_bar.as_ref()
     }
 
-    pub fn fav_icon(&self) -> Option<String> {
-        self.fav_icon.clone()
-    }
-
     pub const fn compression_settings(&self) -> Option<&CompressionSettings> {
         self.compression_settings.as_ref()
     }
@@ -476,36 +520,39 @@ impl ServerState {
         self.scoreboard.as_ref()
     }
 
-    pub fn action_bar(
-        &self,
-        placeholders: &ConfigPlaceholders<'_>,
-    ) -> Result<Option<Component>, MiniMessageError> {
-        Self::render_optional_config_component(self.action_bar.as_deref(), placeholders)
+    pub fn action_bar(&self, placeholders: &ConfigPlaceholders<'_>) -> Option<Component> {
+        self.action_bar
+            .as_ref()
+            .map(|template| template.render(placeholders))
     }
 
+    /// Builds the config placeholders, reading the online count (one lobby
+    /// lock). Prefer [`Self::config_placeholders_with_online`] when the count
+    /// is already known.
     pub fn config_placeholders<'a>(&self, player: &'a str) -> ConfigPlaceholders<'a> {
+        self.config_placeholders_with_online(player, self.online_players())
+    }
+
+    pub const fn config_placeholders_with_online<'a>(
+        &self,
+        player: &'a str,
+        online: u32,
+    ) -> ConfigPlaceholders<'a> {
         ConfigPlaceholders {
             player,
-            online: self.online_players(),
-            max_players: self.max_players(),
+            online,
+            max_players: self.max_players,
             server: DEFAULT_PLACEHOLDER_SERVER,
         }
     }
 
+    /// Parses and renders a `MiniMessage` template string. Prefer the
+    /// pre-parsed [`ConfigTemplate`]s on hot paths.
     pub fn render_config_component(
         content: &str,
         placeholders: &ConfigPlaceholders<'_>,
     ) -> Result<Component, MiniMessageError> {
-        parse_mini_message(&render_config_template(content, placeholders))
-    }
-
-    pub fn render_optional_config_component(
-        content: Option<&str>,
-        placeholders: &ConfigPlaceholders<'_>,
-    ) -> Result<Option<Component>, MiniMessageError> {
-        content
-            .map(|content| Self::render_config_component(content, placeholders))
-            .transpose()
+        Ok(ConfigTemplate::parse(content)?.render(placeholders))
     }
 
     pub const fn is_player_listed(&self) -> bool {
@@ -563,6 +610,53 @@ impl ServerState {
         self.lobby_visibility_toggle.as_ref()
     }
 
+    /// The encoded `SetContainerSlot` packet for a lobby hotbar item, built once
+    /// per protocol version. Empty when the item is not configured or unknown
+    /// for `version`.
+    pub fn lobby_hotbar_packets(
+        &self,
+        version: ProtocolVersion,
+        item: LobbyHotbarItem,
+    ) -> CachedPacketsResult {
+        self.lobby_hotbar_packet_cache
+            .get_or_init((version, item), || {
+                let packet = match item {
+                    LobbyHotbarItem::Selector => self
+                        .lobby_selector
+                        .as_ref()
+                        .and_then(|selector| selector.build_hotbar_packet(version)),
+                    LobbyHotbarItem::VisibilityToggle { players_visible } => self
+                        .lobby_visibility_toggle
+                        .as_ref()
+                        .and_then(|toggle| toggle.build_hotbar_packet(players_visible, version)),
+                };
+                encode_packets(version, packet.map(PacketRegistry::SetContainerSlot))
+            })
+    }
+
+    /// The encoded command tree for `version`, built once by `build`.
+    pub fn commands_packets<F>(&self, version: ProtocolVersion, build: F) -> CachedPacketsResult
+    where
+        F: FnOnce() -> PacketRegistry,
+    {
+        self.commands_packet_cache
+            .get_or_encode(version, || Ok::<_, String>([build()]))
+    }
+
+    /// Opens the selector menu for `version` from the cached, version-resolved
+    /// layout.
+    pub fn selector_menu(&self, window_id: u8, version: ProtocolVersion) -> OpenSelectorState {
+        self.selector_menu_cache
+            .get_or_init(version, || {
+                Arc::new(SelectorMenuLayout::build(
+                    &self.lobby_destinations,
+                    self.lobby_selector.as_ref().and_then(LobbySelector::filler),
+                    version,
+                ))
+            })
+            .open(window_id)
+    }
+
     pub fn lobby_destinations(&self) -> &[LobbyDestination] {
         &self.lobby_destinations
     }
@@ -612,10 +706,6 @@ impl ServerState {
             client_state.clear_lobby_session_id();
             return None;
         }
-        if self.max_players > 0 && self.online_players() >= self.max_players {
-            return None;
-        }
-
         let (x, y, z) = client_state.position();
         let (yaw, pitch) = client_state.rotation();
         let session = LobbySession::new(
@@ -628,7 +718,15 @@ impl ServerState {
         let mut session = session;
         session.chat_visibility = client_state.chat_visibility();
         session.players_visible = client_state.players_visible();
-        let session = self.lobby_state().insert(session);
+        let session = {
+            // Check capacity and insert under a single lock acquisition.
+            let mut lobby_state = self.lobby_state();
+            let online = u32::try_from(lobby_state.len()).unwrap_or(u32::MAX);
+            if self.max_players > 0 && online >= self.max_players {
+                return None;
+            }
+            lobby_state.insert(session)
+        };
         client_state.set_entity_id(session.entity_id.get());
         client_state.set_lobby_session_id(session.session_id);
         Some(session)
@@ -1000,7 +1098,7 @@ pub struct ServerStateBuilder {
     compression_settings: Option<CompressionSettings>,
     title: Option<Title>,
     scoreboard: Option<Scoreboard>,
-    action_bar: Option<String>,
+    action_bar: Option<ConfigTemplate>,
     reduced_debug_info: bool,
     is_player_listed: bool,
     reply_to_status: bool,
@@ -1145,7 +1243,7 @@ impl ServerStateBuilder {
     where
         S: AsRef<str>,
     {
-        self.action_bar = optional_config_template(message.as_ref())?;
+        self.action_bar = optional_parsed_config_template(message.as_ref())?;
         Ok(self)
     }
 
@@ -1364,11 +1462,9 @@ impl ServerStateBuilder {
         header: &str,
         footer: &str,
     ) -> Result<&mut Self, ServerStateBuilderError> {
-        parse_config_template(header)?;
-        parse_config_template(footer)?;
         self.tab_list = Some(TabList {
-            header: header.to_string(),
-            footer: footer.to_string(),
+            header: parsed_config_template(header)?,
+            footer: parsed_config_template(footer)?,
         });
 
         Ok(self)
@@ -1430,9 +1526,8 @@ impl ServerStateBuilder {
         &mut self,
         boss_bar_config: EnabledBossBarConfig,
     ) -> Result<&mut Self, ServerStateBuilderError> {
-        parse_config_template(boss_bar_config.title.as_ref())?;
         self.boss_bar = Some(BossBar {
-            title: boss_bar_config.title,
+            title: parsed_config_template(&boss_bar_config.title)?,
             health: boss_bar_config.health.clamp(0.0, 1.0),
             color: boss_bar_config.color.into(),
             division: boss_bar_config.division.into(),
@@ -1449,8 +1544,8 @@ impl ServerStateBuilder {
         fade_out: i32,
     ) -> Result<&mut Self, ServerStateBuilderError> {
         let title_type = match (
-            optional_config_template(title)?,
-            optional_config_template(subtitle)?,
+            optional_parsed_config_template(title)?,
+            optional_parsed_config_template(subtitle)?,
         ) {
             (Some(title), Some(subtitle)) => Some(TitleType::Both { title, subtitle }),
             (Some(title), None) => Some(TitleType::Title(title)),
@@ -1521,15 +1616,23 @@ impl ServerStateBuilder {
             });
         }
 
+        let motd = parsed_config_template(&self.description_text)?;
+        let status_motd_json = motd.as_static().map(status_description_json);
+        let status_fav_icon_json = self
+            .fav_icon
+            .as_ref()
+            .map(|fav_icon| serde_json::to_string(fav_icon).unwrap_or_default());
+
         Ok(ServerState {
             floodgate: self.floodgate,
             forwarding_mode: self.forwarding_mode,
             spawn_dimension: self.dimension.unwrap_or_default(),
-            motd: parse_config_template(&self.description_text)?,
+            motd,
+            status_motd_json,
             time_world: self.time_world,
             lock_time: self.lock_time,
             max_players: self.max_players,
-            welcome_message: optional_config_template(&self.welcome_message)?,
+            welcome_message: optional_parsed_config_template(&self.welcome_message)?,
             chat_antispam: self.chat_antispam,
             action_bar: self.action_bar,
             connected_clients: Arc::new(AtomicU32::new(0)),
@@ -1561,7 +1664,7 @@ impl ServerStateBuilder {
             tab_list: self.tab_list,
             fetch_player_skins: self.fetch_player_skins,
             boss_bar: self.boss_bar,
-            fav_icon: self.fav_icon,
+            status_fav_icon_json,
             compression_settings: self.compression_settings,
             title: self.title,
             scoreboard: self.scoreboard,
@@ -1575,6 +1678,9 @@ impl ServerStateBuilder {
                 .unwrap_or(DEFAULT_KEEP_ALIVE_INTERVAL_SECS),
             accept_transfers: self.accept_transfers,
             server_commands: self.server_commands,
+            commands_packet_cache: VersionPacketCache::default(),
+            lobby_hotbar_packet_cache: KeyedOnceCache::default(),
+            selector_menu_cache: KeyedOnceCache::default(),
         })
     }
 }
@@ -1634,8 +1740,28 @@ fn validate_lobby_item(item_kind: &'static str, item: &str) -> Result<(), Server
     }
 }
 
-fn parse_scoreboard_template(content: &str) -> Result<(), MiniMessageError> {
-    parse_config_template(content).map(|_| ())
+/// Validates `content` like [`parse_config_template`] and parses it once.
+fn parsed_config_template(content: &str) -> Result<ConfigTemplate, MiniMessageError> {
+    parse_config_template(content)?;
+    ConfigTemplate::parse(content)
+}
+
+fn optional_parsed_config_template(
+    content: &str,
+) -> Result<Option<ConfigTemplate>, MiniMessageError> {
+    if content.is_empty() {
+        Ok(None)
+    } else {
+        parsed_config_template(content).map(Some)
+    }
+}
+
+/// Serializes a status `description` exactly like `StatusResponse` does (via a
+/// `serde_json::Value`).
+fn status_description_json(component: &Component) -> String {
+    serde_json::to_value(component)
+        .and_then(|value| serde_json::to_string(&value))
+        .unwrap_or_default()
 }
 
 fn parse_config_template(content: &str) -> Result<String, MiniMessageError> {
@@ -1651,6 +1777,7 @@ fn parse_config_template(content: &str) -> Result<String, MiniMessageError> {
     Ok(content.to_string())
 }
 
+#[cfg(test)]
 pub fn render_scoreboard_template(
     content: &str,
     placeholders: &ScoreboardPlaceholders<'_>,
@@ -1658,9 +1785,14 @@ pub fn render_scoreboard_template(
     render_config_template(content, placeholders)
 }
 
+/// Substitutes placeholders into `MiniMessage` source. The player name is
+/// escaped so it renders literally once parsed.
 pub fn render_config_template(content: &str, placeholders: &ConfigPlaceholders<'_>) -> String {
     content
-        .replace("{player}", placeholders.player)
+        .replace(
+            "{player}",
+            &crate::server::lobby_chat::escape_minimessage_text(placeholders.player),
+        )
         .replace("{online}", &placeholders.online.to_string())
         .replace("{max_players}", &placeholders.max_players.to_string())
         .replace("{server}", placeholders.server)
@@ -1856,43 +1988,26 @@ mod tests {
         let placeholders = server_state.config_placeholders("Alex");
         let plain = |component: Component| component.to_legacy_text().replace("\u{00a7}r", "");
 
-        assert_eq!(plain(server_state.motd().unwrap()), "MOTD 2/20 lobby");
+        assert_eq!(plain(server_state.motd()), "MOTD 2/20 lobby");
         assert_eq!(
-            plain(
-                server_state
-                    .welcome_message(&placeholders)
-                    .unwrap()
-                    .unwrap()
-            ),
+            plain(server_state.welcome_message(&placeholders).unwrap()),
             "Welcome Alex"
         );
         assert_eq!(
-            plain(server_state.action_bar(&placeholders).unwrap().unwrap()),
+            plain(server_state.action_bar(&placeholders).unwrap()),
             "Online 2"
         );
 
         let tab_list = server_state.tab_list().unwrap();
-        assert_eq!(
-            plain(ServerState::render_config_component(&tab_list.header, &placeholders).unwrap()),
-            "Hi Alex"
-        );
-        assert_eq!(
-            plain(ServerState::render_config_component(&tab_list.footer, &placeholders).unwrap()),
-            "2/20"
-        );
+        assert_eq!(plain(tab_list.header.render(&placeholders)), "Hi Alex");
+        assert_eq!(plain(tab_list.footer.render(&placeholders)), "2/20");
 
         let title = server_state.title().unwrap();
         let TitleType::Both { title, subtitle } = &title.content else {
             panic!("expected title and subtitle");
         };
-        assert_eq!(
-            plain(ServerState::render_config_component(title, &placeholders).unwrap()),
-            "Title Alex"
-        );
-        assert_eq!(
-            plain(ServerState::render_config_component(subtitle, &placeholders).unwrap()),
-            "Server lobby"
-        );
+        assert_eq!(plain(title.render(&placeholders)), "Title Alex");
+        assert_eq!(plain(subtitle.render(&placeholders)), "Server lobby");
 
         let boundaries = server_state.boundaries().unwrap();
         assert_eq!(
@@ -1905,6 +2020,75 @@ mod tests {
             ),
             "Back to spawn, Alex"
         );
+    }
+
+    #[test]
+    fn player_names_render_literally_in_config_templates() {
+        let mut builder = ServerState::builder();
+        builder
+            .welcome_message("<gray>Welcome {player}!")
+            .boundaries(0, "<gray>Back to spawn, {player}")
+            .unwrap();
+        let server_state = builder.build().unwrap();
+        let placeholders = server_state.config_placeholders("<red>Evil&amp;</red>");
+
+        let welcome = server_state.welcome_message(&placeholders).unwrap();
+        assert_eq!(welcome.extra.len(), 1);
+        assert_eq!(welcome.extra[0].text, "Welcome <red>Evil&amp;</red>!");
+        assert_eq!(welcome.extra[0].color.as_deref(), Some("gray"));
+
+        // The string-template path (used for boundary teleport messages) too.
+        let teleport = ServerState::render_config_component(
+            server_state
+                .boundaries()
+                .unwrap()
+                .teleport_message
+                .as_deref()
+                .unwrap(),
+            &placeholders,
+        )
+        .unwrap();
+        assert_eq!(teleport.extra.len(), 1);
+        assert_eq!(
+            teleport.extra[0].text,
+            "Back to spawn, <red>Evil&amp;</red>"
+        );
+        assert_eq!(
+            parse_mini_message(&render_config_template("<gray>{player}", &placeholders))
+                .unwrap()
+                .extra[0]
+                .text,
+            "<red>Evil&amp;</red>"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn pre_parsed_templates_match_parsing_substituted_source() {
+        let sources = [
+            "MOTD {online}/{max_players} {server}",
+            "<gold><bold>PicoLobby</bold></gold><newline><gray>{online} players",
+            "<red>a</red>{player}<red>b</red>",
+            "<gray>Player: <white>{player}",
+            "{player}",
+            "static <green>text</green> &lt;3",
+        ];
+        for source in sources {
+            let template = ConfigTemplate::parse(source).unwrap();
+            for player in ["Steve", "", "Alex_99"] {
+                let placeholders = ConfigPlaceholders {
+                    player,
+                    online: 7,
+                    max_players: 20,
+                    server: "lobby",
+                };
+                assert_eq!(
+                    template.render(&placeholders),
+                    parse_mini_message(&render_config_template(source, &placeholders)).unwrap(),
+                    "{source:?} / {player:?}"
+                );
+            }
+        }
     }
 
     #[test]

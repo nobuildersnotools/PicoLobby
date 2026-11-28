@@ -7,6 +7,7 @@ use minecraft_packets::play::set_container_slot_packet::SetContainerSlotPacket;
 use minecraft_protocol::prelude::ProtocolVersion;
 use pico_precomputed_registries::PrecomputedRegistries;
 use pico_text_component::prelude::{Component, MiniMessageError, parse_mini_message};
+use std::sync::Arc;
 
 /// A version-resolved background filler item used for the selector GUI's empty
 /// slots.
@@ -207,11 +208,88 @@ pub struct OpenSelectorState {
     /// Container state counter.  Incremented each time `SetContainerContent` is
     /// sent (including resyncs).  Only meaningful for 1.17.1+ clients.
     pub state_id: i32,
-    /// 27-element vec; index = container slot.  `Some(id)` means that slot
+    /// 27-element slice; index = container slot.  `Some(id)` means that slot
     /// holds a navigation destination with that id.
-    pub slot_map: Vec<Option<String>>,
+    pub slot_map: Arc<[Option<String>]>,
     /// Pre-built, version-resolved item stacks for the 27 menu slots.
-    pub slots: Vec<LobbySlot>,
+    pub slots: Arc<[LobbySlot]>,
+}
+
+/// The version-resolved selector menu contents. It only depends on the
+/// configuration and the protocol version, so it is built once per version
+/// and shared by every open/resync.
+#[derive(Clone)]
+pub struct SelectorMenuLayout {
+    slot_map: Arc<[Option<String>]>,
+    slots: Arc<[LobbySlot]>,
+}
+
+impl SelectorMenuLayout {
+    /// Builds the menu contents for `version`.
+    ///
+    /// Each destination renders its configured item and lore. Entries with an
+    /// explicit `slot` are placed first; entries without one fill the remaining
+    /// free slots in order. Per-entry items that are unknown for `version` fall
+    /// back to paper so the entry still appears. Entries that cannot be placed
+    /// (out of range or colliding) and overflow past 27 slots are skipped.
+    ///
+    /// Any slot left empty by the destinations is filled with `filler` (when
+    /// configured and resolvable for `version`); these filler slots are not
+    /// selectable.
+    pub fn build(
+        destinations: &[LobbyDestination],
+        filler: Option<&LobbyFiller>,
+        version: ProtocolVersion,
+    ) -> Self {
+        let paper_id = resolve_paper_id(version);
+
+        let filler_slot = filler.and_then(|f| f.build_slot(version));
+        let mut slots = vec![filler_slot.unwrap_or_else(LobbySlot::empty); MENU_SIZE];
+        let mut slot_map: Vec<Option<String>> = vec![None; MENU_SIZE];
+
+        // First pass: entries with an explicit, in-range, unoccupied slot.
+        for dest in destinations {
+            if let Some(slot) = dest.slot
+                && slot < MENU_SIZE
+                && slot_map[slot].is_none()
+            {
+                slots[slot] = build_destination_slot(dest, version, paper_id);
+                slot_map[slot] = Some(dest.id.0.clone());
+            }
+        }
+
+        // Second pass: auto-placed entries fill the first free slot in order.
+        let mut next_free = 0usize;
+        for dest in destinations {
+            if dest.slot.is_some() {
+                continue;
+            }
+            while next_free < MENU_SIZE && slot_map[next_free].is_some() {
+                next_free += 1;
+            }
+            if next_free >= MENU_SIZE {
+                break;
+            }
+            slots[next_free] = build_destination_slot(dest, version, paper_id);
+            slot_map[next_free] = Some(dest.id.0.clone());
+            next_free += 1;
+        }
+
+        Self {
+            slot_map: slot_map.into(),
+            slots: slots.into(),
+        }
+    }
+
+    /// Creates the per-player open-menu state for `window_id`.
+    pub fn open(&self, window_id: u8) -> OpenSelectorState {
+        OpenSelectorState {
+            window_id,
+            state_id: 1,
+            slot_map: Arc::clone(&self.slot_map),
+            slots: Arc::clone(&self.slots),
+        }
+    }
 }
 
 /// Result of classifying a `ClickContainerPacket` against an open selector.
@@ -262,63 +340,16 @@ impl OpenSelectorState {
 pub const MENU_SIZE: usize = 27;
 
 /// Builds the initial `OpenSelectorState` for a player opening the selector
-/// menu.
-///
-/// Each destination renders its configured item and lore. Entries with an
-/// explicit `slot` are placed first; entries without one fill the remaining
-/// free slots in order. Per-entry items that are unknown for `version` fall
-/// back to paper so the entry still appears. Entries that cannot be placed
-/// (out of range or colliding) and overflow past 27 slots are skipped.
-///
-/// Any slot left empty by the destinations is filled with `filler` (when
-/// configured and resolvable for `version`); these filler slots are not
-/// selectable.
+/// menu, without caching. See [`SelectorMenuLayout::build`]; servers use the
+/// per-version cached layout from `ServerState::selector_menu`.
+#[cfg(test)]
 pub fn build_selector_menu(
     window_id: u8,
     destinations: &[LobbyDestination],
     filler: Option<&LobbyFiller>,
     version: ProtocolVersion,
 ) -> OpenSelectorState {
-    let paper_id = resolve_paper_id(version);
-
-    let filler_slot = filler.and_then(|f| f.build_slot(version));
-    let mut slots = vec![filler_slot.unwrap_or_else(LobbySlot::empty); MENU_SIZE];
-    let mut slot_map: Vec<Option<String>> = vec![None; MENU_SIZE];
-
-    // First pass: entries with an explicit, in-range, unoccupied slot.
-    for dest in destinations {
-        if let Some(slot) = dest.slot
-            && slot < MENU_SIZE
-            && slot_map[slot].is_none()
-        {
-            slots[slot] = build_destination_slot(dest, version, paper_id);
-            slot_map[slot] = Some(dest.id.0.clone());
-        }
-    }
-
-    // Second pass: auto-placed entries fill the first free slot in order.
-    let mut next_free = 0usize;
-    for dest in destinations {
-        if dest.slot.is_some() {
-            continue;
-        }
-        while next_free < MENU_SIZE && slot_map[next_free].is_some() {
-            next_free += 1;
-        }
-        if next_free >= MENU_SIZE {
-            break;
-        }
-        slots[next_free] = build_destination_slot(dest, version, paper_id);
-        slot_map[next_free] = Some(dest.id.0.clone());
-        next_free += 1;
-    }
-
-    OpenSelectorState {
-        window_id,
-        state_id: 1,
-        slot_map,
-        slots,
-    }
+    SelectorMenuLayout::build(destinations, filler, version).open(window_id)
 }
 
 /// Builds the version-resolved item stack for a single selector entry.
