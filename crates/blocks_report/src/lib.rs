@@ -174,6 +174,155 @@ mod tests {
         }
     }
 
+    /// FNV-1a over a byte stream, stable across toolchains.
+    fn fnv(h: &mut u64, bytes: &[u8]) {
+        for b in bytes.iter().chain(&[0xff]) {
+            *h ^= u64::from(*b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    /// Fingerprint of `(block, properties) -> native id` for every known state.
+    /// Internal ids themselves are not stable across builds, so hash by name.
+    fn block_mapping_fingerprint(version: ProtocolVersion) -> u64 {
+        let mapping = load_internal_mapping().expect("internal mapping");
+        let mut rows = Vec::new();
+        match get_block_report_id_mapping(version) {
+            Ok(report) => {
+                for block in mapping.mapping.inner() {
+                    for state in block.states.inner() {
+                        let props: Vec<String> = state
+                            .properties
+                            .inner()
+                            .iter()
+                            .map(|p| format!("{}={}", p.name, p.value))
+                            .collect();
+                        let id = get_block_id(&report, state.state_data.internal_id());
+                        rows.push(format!("{}[{}]={id:?}", block.name, props.join(",")));
+                    }
+                }
+            }
+            Err(e) => rows.push(e.to_string()),
+        }
+        rows.sort();
+        let mut h = 0xcbf2_9ce4_8422_2325;
+        for row in rows {
+            fnv(&mut h, row.as_bytes());
+        }
+        h
+    }
+
+    /// Every block entity type in any generated registry, plus an unknown one.
+    fn all_block_entity_names() -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/generated");
+        let mut names = std::collections::BTreeSet::new();
+        names.insert("minecraft:not_a_block_entity".to_string());
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path().join("reports/registries.json");
+            let Ok(content) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+            if let Some(entries) = json["minecraft:block_entity_type"]["entries"].as_object() {
+                names.extend(entries.keys().cloned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn block_entity_fingerprint(version: ProtocolVersion) -> u64 {
+        let lookup = get_block_entity_lookup(version);
+        let mut h = 0xcbf2_9ce4_8422_2325;
+        for name in all_block_entity_names() {
+            fnv(
+                &mut h,
+                format!("{:?}", lookup.get_type_id(&name)).as_bytes(),
+            );
+        }
+        h
+    }
+
+    /// `(version, block mapping fingerprint, block entity fingerprint)`, recorded
+    /// at c7f0e64, before the version tables were deduplicated.
+    const EXPECTED: &[(&str, u64, u64)] = &[
+        ("V26_3", 0x4270_3e7b_d9dd_aa6c, 0x3da4_3752_2b8a_25fe),
+        ("V26_2", 0xc3ea_9ccd_705a_354a, 0x3da4_3752_2b8a_25fe),
+        ("V26_1", 0x8ecb_af76_83b0_b480, 0x74d5_1e2b_6106_0404),
+        ("V1_21_11", 0xc93a_c6c4_0394_7a9e, 0x74d5_1e2b_6106_0404),
+        ("V1_21_9", 0xc93a_c6c4_0394_7a9e, 0x74d5_1e2b_6106_0404),
+        ("V1_21_7", 0x9fac_fc66_bd44_a535, 0x2b79_3e19_e57f_cb83),
+        ("V1_21_6", 0x9fac_fc66_bd44_a535, 0x2b79_3e19_e57f_cb83),
+        ("V1_21_5", 0x4868_5889_0f36_074c, 0x2b79_3e19_e57f_cb83),
+        ("V1_21_4", 0x82b3_526a_e1b2_239e, 0xd2a4_ffd4_5857_f15e),
+        ("V1_21_2", 0x80e5_915a_18f4_c67d, 0xd2a4_ffd4_5857_f15e),
+        ("V1_21", 0x0c40_b3bf_753d_c334, 0x0d95_6776_d333_48cb),
+        ("V1_20_5", 0x0c40_b3bf_753d_c334, 0x0d95_6776_d333_48cb),
+        ("V1_20_3", 0x3189_b3f7_10d2_1c99, 0x10fa_f58f_2c7a_4fc9),
+        ("V1_20_2", 0xf7ff_3a4f_1a29_93bf, 0xbe1a_9ac4_253d_211e),
+        ("V1_20", 0x2be2_57b7_1bec_5cf0, 0xbe1a_9ac4_253d_211e),
+        ("V1_19_4", 0xbcee_ede7_6811_6f74, 0x1676_1895_8332_4acf),
+        ("V1_19_3", 0x70e1_83c4_2306_5e69, 0x0041_9af3_f50b_96d4),
+        ("V1_19_1", 0x8381_05b1_a6be_bbb6, 0xc8db_7b22_34da_500f),
+        ("V1_19", 0x8381_05b1_a6be_bbb6, 0xc8db_7b22_34da_500f),
+        ("V1_18_2", 0xf4b1_85bd_0d50_ebcd, 0x65ca_843c_b323_0584),
+        ("V1_18", 0xf4b1_85bd_0d50_ebcd, 0x65ca_843c_b323_0584),
+        ("V1_17_1", 0xf4b1_85bd_0d50_ebcd, 0x65ca_843c_b323_0584),
+        ("V1_17", 0xf4b1_85bd_0d50_ebcd, 0x65ca_843c_b323_0584),
+        ("V1_16_4", 0xeb93_1548_f0c6_3bfe, 0x4efe_a2af_406c_dbc3),
+        ("V1_16_3", 0xeb93_1548_f0c6_3bfe, 0x4efe_a2af_406c_dbc3),
+        ("V1_16_2", 0xeb93_1548_f0c6_3bfe, 0x4efe_a2af_406c_dbc3),
+        ("V1_16_1", 0x92d9_de32_8061_6ecc, 0x4efe_a2af_406c_dbc3),
+        ("V1_16", 0x92d9_de32_8061_6ecc, 0x4efe_a2af_406c_dbc3),
+        ("V1_15_2", 0xb24e_c4cb_4ba4_769a, 0x3da4_3752_2b8a_25fe),
+        ("V1_15_1", 0xb24e_c4cb_4ba4_769a, 0x3da4_3752_2b8a_25fe),
+        ("V1_15", 0xb24e_c4cb_4ba4_769a, 0x3da4_3752_2b8a_25fe),
+        ("V1_14_4", 0xe09d_cdef_4867_f687, 0x3da4_3752_2b8a_25fe),
+        ("V1_14_3", 0xe09d_cdef_4867_f687, 0x3da4_3752_2b8a_25fe),
+        ("V1_14_2", 0xe09d_cdef_4867_f687, 0x3da4_3752_2b8a_25fe),
+        ("V1_14_1", 0xe09d_cdef_4867_f687, 0x3da4_3752_2b8a_25fe),
+        ("V1_14", 0xe09d_cdef_4867_f687, 0x3da4_3752_2b8a_25fe),
+        ("V1_13_2", 0xb1c0_7b2f_ec7b_def3, 0x3da4_3752_2b8a_25fe),
+        ("V1_13_1", 0x691d_13e2_5050_ef13, 0x3da4_3752_2b8a_25fe),
+        ("V1_13", 0x691d_13e2_5050_ef13, 0x3da4_3752_2b8a_25fe),
+        ("V1_12_2", 0x2123_bfaf_2524_9091, 0x3da4_3752_2b8a_25fe),
+        ("V1_12_1", 0x2123_bfaf_2524_9091, 0x3da4_3752_2b8a_25fe),
+        ("V1_12", 0x2123_bfaf_2524_9091, 0x3da4_3752_2b8a_25fe),
+        ("V1_11_1", 0x7109_cc67_e21f_444c, 0x3da4_3752_2b8a_25fe),
+        ("V1_11", 0x7109_cc67_e21f_444c, 0x3da4_3752_2b8a_25fe),
+        ("V1_10", 0x0400_4a49_2bc7_b23e, 0x3da4_3752_2b8a_25fe),
+        ("V1_9_3", 0x0400_4a49_2bc7_b23e, 0x3da4_3752_2b8a_25fe),
+        ("V1_9_2", 0x0400_4a49_2bc7_b23e, 0x3da4_3752_2b8a_25fe),
+        ("V1_9_1", 0x0400_4a49_2bc7_b23e, 0x3da4_3752_2b8a_25fe),
+        ("V1_9", 0x0400_4a49_2bc7_b23e, 0x3da4_3752_2b8a_25fe),
+        ("V1_8", 0x2086_dba7_e061_8a08, 0x3da4_3752_2b8a_25fe),
+        ("V1_7_6", 0x2086_dba7_e061_8a08, 0x3da4_3752_2b8a_25fe),
+        ("V1_7_2", 0x2086_dba7_e061_8a08, 0x3da4_3752_2b8a_25fe),
+        ("Any", 0x2146_360b_f6e6_422f, 0x3da4_3752_2b8a_25fe),
+        ("Unsupported", 0x875d_e28a_afbd_4146, 0x3da4_3752_2b8a_25fe),
+    ];
+
+    #[test]
+    fn lookups_match_recorded_fingerprints() {
+        assert_eq!(EXPECTED.len(), ProtocolVersion::ALL_VERSION.len());
+        for version in ProtocolVersion::ALL_VERSION {
+            let name = format!("{version:?}");
+            let (_, blocks, entities) = EXPECTED
+                .iter()
+                .find(|(v, _, _)| *v == name)
+                .unwrap_or_else(|| panic!("no fingerprint for {name}"));
+            assert_eq!(
+                block_mapping_fingerprint(*version),
+                *blocks,
+                "block ids changed for {name}"
+            );
+            assert_eq!(
+                block_entity_fingerprint(*version),
+                *entities,
+                "block entity ids changed for {name}"
+            );
+        }
+    }
+
     #[test]
     fn every_supported_version_has_a_mapping() {
         // The V1_16 cross-version pivot is gone: each version resolves directly.

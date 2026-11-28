@@ -12,6 +12,7 @@ use minecraft_protocol::prelude::{BinaryWriter, EncodePacket};
 use proc_macro2::{Ident, Span};
 use protocol_version::protocol_version::ProtocolVersion;
 use quote::quote;
+use std::collections::HashMap;
 use std::path::Path;
 use std::{env, fs};
 
@@ -40,38 +41,44 @@ fn main() -> anyhow::Result<()> {
 
     // 3. Serialize internal mapping
     let save_path = out_path.join("internal_mapping");
-    write(&internal_mapping, &save_path)?;
+    fs::write(&save_path, encode(&internal_mapping)?)?;
 
     // 4. Create per-version report mappings (InternalId → native block id) from the
     //    committed ViaVersion-derived tables under data/generated/Any/via.
-    let mut mappings_arms = Vec::new();
-    let report_mappings = build_via_report_mappings(&internal_mapping)?;
-    for mapping in report_mappings {
-        let file_name = format!("version_mapping_{}", mapping.protocol_version);
-        let save_path = out_path.join(file_name);
-        write(&mapping.mapping, &save_path)?;
-
+    //    Versions with identical tables share one embedded blob.
+    let mut blob_by_content: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut blob_versions: Vec<Vec<Ident>> = Vec::new();
+    for mapping in build_via_report_mappings(&internal_mapping)? {
+        let bytes = encode(&mapping.mapping)?;
+        let next = blob_versions.len();
+        let index = *blob_by_content.entry(bytes.clone()).or_insert(next);
+        if index == next {
+            fs::write(out_path.join(format!("version_mapping_{index}")), &bytes)?;
+            blob_versions.push(Vec::new());
+        }
         let version_ident = Ident::new(&mapping.protocol_version.to_string(), Span::call_site());
-        let file_path_str = save_path.to_str().unwrap().to_string();
-        let arm = quote! {
-            ProtocolVersion::#version_ident => {
-                let bytes = include_bytes!(#file_path_str);
-                let mut reader = minecraft_protocol::prelude::BinaryReader::new(bytes);
-                Ok(ReportIdMapping::decode(&mut reader, minecraft_protocol::prelude::ProtocolVersion::latest())?)
-            },
-        };
-
-        mappings_arms.push(arm);
+        blob_versions[index].push(version_ident);
     }
 
-    let generated_code = quote! {
+    let mapping_arms = blob_versions.iter().enumerate().map(|(index, versions)| {
+        let file_path_str = out_path
+            .join(format!("version_mapping_{index}"))
+            .to_str()
+            .unwrap()
+            .to_string();
+        quote! {
+            #(ProtocolVersion::#versions)|* => include_bytes!(#file_path_str),
+        }
+    });
 
-        #[allow(clippy::match_same_arms)]
+    let generated_code = quote! {
         pub fn get_blocks_reports(protocol_version: minecraft_protocol::prelude::ProtocolVersion) -> Result<ReportIdMapping, BlockReportIdMappingError> {
-            match protocol_version {
-                #(#mappings_arms)*
-                _ => Err(BlockReportIdMappingError::UnsupportedVersion(protocol_version)),
-            }
+            let bytes: &'static [u8] = match protocol_version {
+                #(#mapping_arms)*
+                _ => return Err(BlockReportIdMappingError::UnsupportedVersion(protocol_version)),
+            };
+            let mut reader = minecraft_protocol::prelude::BinaryReader::new(bytes);
+            Ok(ReportIdMapping::decode(&mut reader, minecraft_protocol::prelude::ProtocolVersion::latest())?)
         }
     };
 
@@ -81,50 +88,62 @@ fn main() -> anyhow::Result<()> {
     // 5. Load block entity type data
     let block_entity_reports = load_block_entity_data()?;
 
-    // 6. Generate block entity lookup code
-    let mut entity_arms = Vec::new();
+    // 6. Generate block entity lookup code: one name-sorted static table per
+    //    unique content, so a lookup is a binary search with no allocation.
+    type Table = Vec<(String, i32)>;
+    let mut table_by_content: HashMap<Table, usize> = HashMap::new();
+    let mut tables: Vec<(Table, Vec<Ident>)> = Vec::new();
     let mut entity_version_idents = Vec::new();
 
     for report in block_entity_reports {
         let version_ident = Ident::new(&report.protocol_version.to_string(), Span::call_site());
         entity_version_idents.push(version_ident.clone());
 
-        // Create the map literal
-        let entries: Vec<_> = report
-            .type_map
-            .iter()
-            .map(|(name, id)| {
-                quote! {
-                    map.insert(#name.to_string(), #id);
-                }
-            })
-            .collect();
-
-        let arm = quote! {
-            ProtocolVersion::#version_ident => {
-                let mut map = std::collections::HashMap::new();
-                #(#entries)*
-                BlockEntityTypeLookup { type_map: map }
-            },
-        };
-
-        entity_arms.push(arm);
+        let mut entries: Table = report.type_map.into_iter().collect();
+        entries.sort();
+        let next = tables.len();
+        let index = *table_by_content.entry(entries.clone()).or_insert(next);
+        if index == next {
+            tables.push((entries, Vec::new()));
+        }
+        tables[index].1.push(version_ident);
     }
 
-    let entity_lookup_code = quote! {
-        use std::collections::HashMap;
+    let table_name =
+        |index: usize| Ident::new(&format!("BLOCK_ENTITY_TYPES_{index}"), Span::call_site());
+    let table_statics = tables.iter().enumerate().map(|(index, (entries, _))| {
+        let name = table_name(index);
+        let rows = entries.iter().map(|(name, id)| quote! { (#name, #id) });
+        quote! {
+            static #name: &[(&str, i32)] = &[#(#rows),*];
+        }
+    });
+    let entity_arms = tables.iter().enumerate().map(|(index, (_, versions))| {
+        let name = table_name(index);
+        quote! {
+            #(ProtocolVersion::#versions)|* => #name,
+        }
+    });
 
+    let entity_lookup_code = quote! {
+        #(#table_statics)*
+
+        /// Block entity type ids of one protocol version, sorted by name.
+        #[derive(Clone, Copy, Debug)]
         pub struct BlockEntityTypeLookup {
-            type_map: HashMap<String, i32>,
+            type_map: &'static [(&'static str, i32)],
         }
 
         impl BlockEntityTypeLookup {
             pub fn get_type_id(&self, block_entity_name: &str) -> Option<i32> {
-                self.type_map.get(block_entity_name).copied()
+                self.type_map
+                    .binary_search_by(|(name, _)| (*name).cmp(block_entity_name))
+                    .ok()
+                    .and_then(|index| self.type_map.get(index))
+                    .map(|(_, id)| *id)
             }
         }
 
-        #[allow(clippy::match_same_arms)]
         pub fn get_block_entity_lookup(protocol_version: minecraft_protocol::prelude::ProtocolVersion) -> BlockEntityTypeLookup {
             use minecraft_protocol::prelude::ProtocolVersion;
 
@@ -133,10 +152,11 @@ fn main() -> anyhow::Result<()> {
             let closest = available.iter().rev().find(|&&v| v <= protocol_version).copied()
                 .unwrap_or(ProtocolVersion::latest());
 
-            match closest {
+            let type_map: &'static [(&'static str, i32)] = match closest {
                 #(#entity_arms)*
-                _ => BlockEntityTypeLookup { type_map: HashMap::new() }
-            }
+                _ => &[],
+            };
+            BlockEntityTypeLookup { type_map }
         }
     };
 
@@ -146,10 +166,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write<T: EncodePacket>(element: &T, save_path: &Path) -> anyhow::Result<()> {
+fn encode<T: EncodePacket>(element: &T) -> anyhow::Result<Vec<u8>> {
     let mut writer = BinaryWriter::new();
     element.encode(&mut writer, ProtocolVersion::latest())?;
-    let bytes = writer.into_inner();
-    fs::write(save_path, bytes)?;
-    Ok(())
+    Ok(writer.into_inner())
 }
