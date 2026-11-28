@@ -2,7 +2,7 @@ use proc_macro::TokenStream;
 use protocol_version::protocol_version::ProtocolVersion;
 use quote::{format_ident, quote};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -172,7 +172,7 @@ impl Parse for ProtocolIdAttribute {
     }
 }
 
-fn load_all_protocol_data() -> HashMap<String, RawPacketData> {
+fn load_all_protocol_data() -> BTreeMap<String, RawPacketData> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let data_dir = manifest_dir
         .parent()
@@ -180,7 +180,7 @@ fn load_all_protocol_data() -> HashMap<String, RawPacketData> {
         .join("data")
         .join("generated");
 
-    let mut all_data = HashMap::new();
+    let mut all_data = BTreeMap::new();
 
     for entry in fs::read_dir(data_dir).expect("Failed to read data/generated directory") {
         let entry = entry.unwrap();
@@ -202,7 +202,7 @@ fn load_all_protocol_data() -> HashMap<String, RawPacketData> {
 
 fn generate_decode_impl(
     variants: &[PacketVariantInfo],
-    protocol_data: &HashMap<String, RawPacketData>,
+    protocol_data: &BTreeMap<String, RawPacketData>,
 ) -> proc_macro2::TokenStream {
     let report_arms = protocol_data.iter().map(|(version_name, report)| {
         let version_number = ProtocolVersion::from_str(version_name).expect("Failed to parse version name").version_number();
@@ -281,7 +281,7 @@ fn generate_decode_impl(
 fn generate_encode_impl(
     enum_ident: &Ident,
     variants: &[PacketVariantInfo],
-    protocol_data: &HashMap<String, RawPacketData>,
+    protocol_data: &BTreeMap<String, RawPacketData>,
 ) -> proc_macro2::TokenStream {
     let variant_arms = variants
         .iter()
