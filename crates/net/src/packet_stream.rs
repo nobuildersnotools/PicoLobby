@@ -3,6 +3,7 @@ use crate::raw_packet::RawPacket;
 use flate2::read::ZlibDecoder;
 use flate2::{Compress, Compression, FlushCompress, Status};
 use minecraft_protocol::prelude::*;
+use std::cell::RefCell;
 use std::io::{self, Read};
 use std::num::TryFromIntError;
 use thiserror::Error;
@@ -30,7 +31,28 @@ const MAX_VAR_INT_LENGTH: usize = 5;
 struct CompressionSettings {
     threshold: usize,
     level: u32,
-    compressor: Compress,
+}
+
+thread_local! {
+    /// One reusable deflate state per worker thread. A deflate state is a few
+    /// hundred KB, so allocating one per packet is slow and keeping one per
+    /// connection would cost that much memory per player. Compression never
+    /// spans an `.await`, so the thread-local is never borrowed re-entrantly.
+    static COMPRESSOR: RefCell<Option<(u32, Compress)>> = const { RefCell::new(None) };
+}
+
+fn with_compressor<T>(level: u32, f: impl FnOnce(&mut Compress) -> T) -> T {
+    COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot
+            .as_ref()
+            .is_none_or(|(cached_level, _)| *cached_level != level)
+        {
+            *slot = Some((level, Compress::new(Compression::new(level), true)));
+        }
+        let (_, compressor) = slot.as_mut().expect("compressor was just initialised");
+        f(compressor)
+    })
 }
 
 pub struct PacketStream<Stream>
@@ -68,11 +90,7 @@ where
     /// equal to `threshold`.
     pub fn set_compression(&mut self, threshold: usize, level: u32) {
         let level = level.clamp(0, 9);
-        self.compression_settings = Some(CompressionSettings {
-            threshold,
-            level,
-            compressor: Compress::new(Compression::new(level), true),
-        });
+        self.compression_settings = Some(CompressionSettings { threshold, level });
     }
 
     /// Reads a single packet from the stream, handling decompression if enabled.
@@ -106,7 +124,7 @@ where
             return Err(PacketLengthParseError::PacketTooLarge.into());
         }
 
-        match self.compression_settings.as_mut() {
+        match self.compression_settings.as_ref() {
             None => {
                 write_var_int(&mut self.write_buffer, packet_length)?;
                 self.queue_payload(packet.bytes()).await?;
@@ -118,11 +136,10 @@ where
                 self.queue_payload(packet.bytes()).await?;
             }
             Some(settings) => {
-                let compressor = &mut settings.compressor;
-                let payload =
-                    packet.compressed_payload(settings.threshold, settings.level, |data| {
-                        compress_payload(compressor, data)
-                    })?;
+                let level = settings.level;
+                let payload = packet.compressed_payload(settings.threshold, level, |data| {
+                    with_compressor(level, |compressor| compress_payload(compressor, data))
+                })?;
                 write_var_int(&mut self.write_buffer, payload.as_slice().len())?;
                 // Borrow juggling: the payload borrows `packet`, not `self`.
                 let payload_bytes = payload.as_slice();

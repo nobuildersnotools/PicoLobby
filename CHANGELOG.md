@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Inbound packets could be lost (desyncing the connection) when a broadcast or keep-alive arrived while a packet was only partially received
+- Other players' positions could drift permanently for a client that dropped a movement broadcast
+- `{player}` in config templates is now inserted literally instead of being parsed as MiniMessage
+
+### Changed
+
+- Socket writes are coalesced: ~10x fewer send calls and ~9x less CPU with 100 moving players
+- Chunk packets omit empty sections and implicit light data: joins send 13x (1.8) to 9x (26.3) fewer bytes
+- Registry data, tags, commands, selector items/menu and MiniMessage templates are built once instead of per join
+- Compressed packets are deflated once and shared between recipients
+- Precomputed registry and block mapping tables are deduplicated: release binary is ~2.8 MB smaller
+
 ## [1.12.2+mc26.1.2] - 2026-04-12
 
 ### Fixed
