@@ -1468,7 +1468,8 @@ mod tests {
         let data = raw_packet.data();
 
         assert_eq!(raw_packet.packet_id(), Some(33));
-        assert_eq!(&data[0..11], &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0xFF, 0xFF]);
+        // A void chunk only sends its bottom section (an empty mask would unload it).
+        assert_eq!(&data[0..11], &[0, 0, 0, 0, 0, 0, 0, 0, 1, 0x00, 0x01]);
 
         let mut reader = BinaryReader::new(&data[11..]);
         #[allow(clippy::cast_sign_loss)]

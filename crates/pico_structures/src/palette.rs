@@ -1,4 +1,5 @@
 use blocks_report::InternalId;
+use std::sync::Arc;
 
 pub enum Palette {
     Single {
@@ -7,7 +8,8 @@ pub enum Palette {
     Paletted {
         bits_per_entry: u8,
         internal_palette: Vec<InternalId>, // Only the internal palette must be remapped before sending
-        packed_data: Vec<u64>,
+        /// Shared so packet encoding can reuse it without copying.
+        packed_data: Arc<[u64]>,
     },
     Direct {
         internal_data: Vec<InternalId>, // Data must be remapped and packet before sending
@@ -27,7 +29,7 @@ impl Palette {
         Self::Paletted {
             bits_per_entry,
             internal_palette,
-            packed_data,
+            packed_data: packed_data.into(),
         }
     }
 

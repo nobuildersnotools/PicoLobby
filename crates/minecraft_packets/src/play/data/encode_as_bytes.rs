@@ -2,34 +2,22 @@ use minecraft_protocol::prelude::{
     BinaryWriter, BinaryWriterError, EncodePacket, ProtocolVersion, VarInt,
 };
 
-pub struct EncodeAsBytes<T>(T);
+/// Writes the bytes produced by `encode_payload`, prefixed with their length
+/// as a VarInt.
+///
+/// The VarInt's width depends on the payload size, so the payload is staged
+/// in its own buffer sized by `capacity_hint` (avoiding regrowth) and then
+/// copied once into `writer`.
+pub fn encode_as_bytes(
+    writer: &mut BinaryWriter,
+    protocol_version: ProtocolVersion,
+    capacity_hint: usize,
+    encode_payload: impl FnOnce(&mut BinaryWriter) -> Result<(), BinaryWriterError>,
+) -> Result<(), BinaryWriterError> {
+    let mut payload_writer = BinaryWriter::with_capacity(capacity_hint);
+    encode_payload(&mut payload_writer)?;
 
-impl<T> EncodeAsBytes<T> {
-    pub fn new(data: T) -> Self {
-        Self(data)
-    }
-
-    pub fn inner(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T> EncodePacket for EncodeAsBytes<T>
-where
-    T: EncodePacket,
-{
-    fn encode(
-        &self,
-        writer: &mut BinaryWriter,
-        protocol_version: ProtocolVersion,
-    ) -> Result<(), BinaryWriterError> {
-        let mut payload_writer = BinaryWriter::default();
-        self.0.encode(&mut payload_writer, protocol_version)?;
-
-        let payload_size = VarInt::new(payload_writer.len() as i32);
-        payload_size.encode(writer, protocol_version)?;
-
-        writer.write_bytes(payload_writer.as_slice())?;
-        Ok(())
-    }
+    VarInt::new(i32::try_from(payload_writer.len())?).encode(writer, protocol_version)?;
+    writer.write_bytes(payload_writer.as_slice())?;
+    Ok(())
 }

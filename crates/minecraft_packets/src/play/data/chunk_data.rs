@@ -1,12 +1,13 @@
 use crate::play::data::chunk_context::{VoidChunkContext, WorldContext};
 use crate::play::data::chunk_section::ChunkSection;
-use crate::play::data::encode_as_bytes::EncodeAsBytes;
+use crate::play::data::encode_as_bytes::encode_as_bytes;
 use crate::play::data::palette_container::PaletteContainer;
 use blocks_report::{BlockEntityTypeLookup, get_block_entity_lookup};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use minecraft_protocol::prelude::*;
 use pico_nbt::{IndexMap, Value};
+use std::collections::HashMap;
 use std::io::Write;
 
 fn height_maps(protocol_version: ProtocolVersion) -> Value {
@@ -39,7 +40,9 @@ pub struct ChunkData {
     /// This array is always of length 1024
     biomes: Vec<i32>,
 
-    data: EncodeAsBytes<Vec<ChunkSection>>,
+    /// Every section of the column, bottom to top. 1.18+ clients get all of
+    /// them; older clients only get those in [`Self::section_mask`].
+    sections: Vec<ChunkSection>,
 
     // 1.17 and below
     block_entities: LengthPaddedVec<Value>,
@@ -76,7 +79,16 @@ impl EncodePacket for ChunkData {
             self.biomes.encode(writer, protocol_version)?;
         }
 
-        self.data.encode(writer, protocol_version)?;
+        let sections = if protocol_version.is_after_inclusive(ProtocolVersion::V1_18) {
+            self.sections.iter().collect()
+        } else {
+            self.sent_sections(protocol_version)
+        };
+        encode_as_bytes(writer, protocol_version, sections.len() * 1024, |payload| {
+            sections
+                .iter()
+                .try_for_each(|section| section.encode(payload, protocol_version))
+        })?;
 
         if protocol_version.is_before_inclusive(ProtocolVersion::V1_17_1) {
             self.block_entities.encode(writer, protocol_version)?;
@@ -89,6 +101,57 @@ impl EncodePacket for ChunkData {
 }
 
 impl ChunkData {
+    /// Sections sent to pre-1.18 clients, as a bit per section (bottom = bit
+    /// 0): every section that isn't entirely air. Clients treat missing
+    /// sections as air with sky light derived from the height map, like a
+    /// vanilla server's empty sections. Before 1.9 a full chunk with an empty
+    /// mask means "unload this chunk", so those clients always get at least
+    /// the bottom section.
+    pub fn section_mask(&self, protocol_version: ProtocolVersion) -> u64 {
+        let mask = self
+            .sections
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, section)| !is_single_block_section(section, 0))
+            .fold(0u64, |mask, (index, _)| mask | (1 << index));
+
+        if mask == 0
+            && !self.sections.is_empty()
+            && protocol_version.is_before_inclusive(ProtocolVersion::V1_8)
+        {
+            1
+        } else {
+            mask
+        }
+    }
+
+    /// Index (bottom = 0) of the highest section that isn't entirely air.
+    pub fn highest_non_air_section(&self) -> Option<usize> {
+        self.sections
+            .iter()
+            .rposition(|section| !is_single_block_section(section, 0))
+    }
+
+    /// Fills section `index` with the native block id `id` (0 = air).
+    #[cfg(test)]
+    pub(crate) fn fill_section(&mut self, index: usize, id: i32) {
+        let section = &mut self.sections[index];
+        section.block_states = PaletteContainer::single_valued(id);
+        section.block_count = if id == 0 { 0 } else { 4096 };
+    }
+
+    fn sent_sections(&self, protocol_version: ProtocolVersion) -> Vec<&ChunkSection> {
+        let mask = self.section_mask(protocol_version);
+        self.sections
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .map(|(_, section)| section)
+            .collect()
+    }
+
     pub fn void(context: VoidChunkContext) -> Self {
         let section_count = context.dimension_height / ChunkSection::SECTION_SIZE;
 
@@ -99,10 +162,7 @@ impl ChunkData {
             }]),
             v1_16_2_biomes: LengthPaddedVec::new(vec![VarInt::new(context.biome_index); 1024]),
             biomes: vec![context.biome_index; 1024],
-            data: EncodeAsBytes::new(vec![
-                ChunkSection::void(context.biome_index);
-                section_count as usize
-            ]),
+            sections: vec![ChunkSection::void(context.biome_index); section_count as usize],
             block_entities: LengthPaddedVec::default(),
             v1_18_block_entities: LengthPaddedVec::default(),
             has_sky_light: context.has_sky_light,
@@ -151,7 +211,7 @@ impl ChunkData {
                 1024
             ]),
             biomes: vec![chunk_context.biome_index; 1024],
-            data: EncodeAsBytes::new(data),
+            sections: data,
             block_entities: LengthPaddedVec::new(block_entities_legacy),
             v1_18_block_entities: LengthPaddedVec::new(block_entities),
             has_sky_light: chunk_context.has_sky_light,
@@ -225,19 +285,14 @@ impl ChunkData {
             self.biomes.encode(writer, protocol_version)?;
         }
 
+        let sections = self.sent_sections(protocol_version);
         let mut payload_writer = BinaryWriter::default();
-        if protocol_version == ProtocolVersion::V1_8 {
-            encode_v1_8_sections(self.data.inner(), &mut payload_writer, self.has_sky_light)?;
-        } else {
-            for section in self.data.inner() {
-                encode_pre_v1_16_section(
-                    section,
-                    &mut payload_writer,
-                    protocol_version,
-                    self.has_sky_light,
-                )?;
-            }
-        }
+        encode_pre_v1_16_sections(
+            &sections,
+            &mut payload_writer,
+            protocol_version,
+            self.has_sky_light,
+        )?;
 
         if protocol_version.between_inclusive(ProtocolVersion::V1_13, ProtocolVersion::V1_14_4) {
             // 1.13–1.14: 256 biome integers (one per column, z * 16 | x), appended
@@ -270,6 +325,26 @@ impl ChunkData {
     }
 }
 
+fn encode_pre_v1_16_sections(
+    sections: &[&ChunkSection],
+    writer: &mut BinaryWriter,
+    protocol_version: ProtocolVersion,
+    has_sky_light: bool,
+) -> Result<(), BinaryWriterError> {
+    // 1.7 and 1.8 group each array type across all sent sections; later
+    // versions write each section in full.
+    if protocol_version == ProtocolVersion::V1_8 {
+        return encode_v1_8_sections(sections, writer, has_sky_light);
+    }
+    if protocol_version.is_before_inclusive(ProtocolVersion::V1_7_6) {
+        return encode_pre_flattening_sections(sections, writer, has_sky_light);
+    }
+    for section in sections {
+        encode_pre_v1_16_section(section, writer, protocol_version, has_sky_light)?;
+    }
+    Ok(())
+}
+
 fn encode_pre_v1_16_section(
     section: &ChunkSection,
     writer: &mut BinaryWriter,
@@ -277,13 +352,11 @@ fn encode_pre_v1_16_section(
     has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
     if protocol_version == ProtocolVersion::V1_8 {
-        encode_v1_8_sections(std::slice::from_ref(section), writer, has_sky_light)?;
-        return Ok(());
+        return encode_v1_8_sections(&[section], writer, has_sky_light);
     }
 
     if protocol_version.is_before_inclusive(ProtocolVersion::V1_7_6) {
-        encode_pre_flattening_section(section, writer, has_sky_light)?;
-        return Ok(());
+        return encode_pre_flattening_sections(&[section], writer, has_sky_light);
     }
 
     if protocol_version.is_before_inclusive(ProtocolVersion::V1_12_2) {
@@ -303,13 +376,13 @@ fn encode_pre_v1_16_section(
 
 /// Inline per-section light used before 1.14: block light, then sky light only
 /// in dimensions that have skylight.
+const NO_BLOCK_LIGHT: [u8; 2048] = [0; 2048];
+const FULL_SKY_LIGHT: [u8; 2048] = [0xFF; 2048];
+
 fn write_legacy_section_light(
     writer: &mut BinaryWriter,
     has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
-    const NO_BLOCK_LIGHT: [u8; 2048] = [0; 2048];
-    const FULL_SKY_LIGHT: [u8; 2048] = [0xFF; 2048];
-
     writer.write_bytes(&NO_BLOCK_LIGHT)?;
     if has_sky_light {
         writer.write_bytes(&FULL_SKY_LIGHT)?;
@@ -322,8 +395,7 @@ fn encode_flattened_section_blocks(
     writer: &mut BinaryWriter,
     protocol_version: ProtocolVersion,
 ) -> Result<(), BinaryWriterError> {
-    let ids = section_block_ids(section);
-    let (palette, palette_indices) = build_indirect_palette(&ids);
+    let (palette, palette_indices) = section_palette(section);
 
     let bits_per_block = bits_needed(palette.len()).clamp(4, 8) as u8;
     bits_per_block.encode(writer, protocol_version)?;
@@ -342,49 +414,27 @@ fn encode_flattened_section_blocks(
 }
 
 fn encode_v1_8_sections(
-    sections: &[ChunkSection],
+    sections: &[&ChunkSection],
     writer: &mut BinaryWriter,
     has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
-    if sections
-        .iter()
-        .all(|section| is_single_block_section(section, 0))
-    {
-        const EMPTY_BLOCK_STATES: [u8; 8192] = [0; 8192];
-        const NO_BLOCK_LIGHT: [u8; 2048] = [0; 2048];
-        const FULL_SKY_LIGHT: [u8; 2048] = [0xFF; 2048];
-
-        for _ in sections {
-            writer.write_bytes(&EMPTY_BLOCK_STATES)?;
-        }
-        for _ in sections {
-            writer.write_bytes(&NO_BLOCK_LIGHT)?;
-        }
-        if has_sky_light {
-            for _ in sections {
-                writer.write_bytes(&FULL_SKY_LIGHT)?;
-            }
-        }
-        return Ok(());
-    }
-
-    let mut block_lights = Vec::with_capacity(sections.len());
-    let mut sky_lights = Vec::with_capacity(sections.len());
+    const EMPTY_BLOCK_STATES: [u8; 8192] = [0; 8192];
 
     for section in sections {
-        for state in legacy_block_states(section) {
-            write_v1_8_block_state(writer, state)?;
+        if is_single_block_section(section, 0) {
+            writer.write_bytes(&EMPTY_BLOCK_STATES)?;
+        } else {
+            for state in legacy_block_states(section) {
+                write_v1_8_block_state(writer, state)?;
+            }
         }
-        block_lights.push(vec![0x00; 2048]);
-        sky_lights.push(vec![0xFF; 2048]);
     }
-
-    for light in block_lights {
-        writer.write_bytes(&light)?;
+    for _ in sections {
+        writer.write_bytes(&NO_BLOCK_LIGHT)?;
     }
     if has_sky_light {
-        for light in sky_lights {
-            writer.write_bytes(&light)?;
+        for _ in sections {
+            writer.write_bytes(&FULL_SKY_LIGHT)?;
         }
     }
 
@@ -403,21 +453,41 @@ fn write_v1_8_block_state(writer: &mut BinaryWriter, state: u16) -> Result<(), B
     Ok(())
 }
 
-fn encode_pre_flattening_section(
-    section: &ChunkSection,
+/// 1.7: block id arrays for every sent section, then metadata nibbles, then
+/// block light, then sky light (no "add" arrays are sent).
+fn encode_pre_flattening_sections(
+    sections: &[&ChunkSection],
     writer: &mut BinaryWriter,
     has_sky_light: bool,
 ) -> Result<(), BinaryWriterError> {
-    let mut block_ids = Vec::with_capacity(4096);
-    let mut metas = Vec::with_capacity(4096);
-    for state in legacy_block_states(section) {
-        block_ids.push((state >> 4) as u8);
-        metas.push((state & 0xF) as u8);
-    }
+    let states: Vec<Vec<u16>> = sections
+        .iter()
+        .map(|section| legacy_block_states(section))
+        .collect();
 
-    writer.write_bytes(&block_ids)?;
-    writer.write_bytes(&pack_nibbles(&metas))?;
-    write_legacy_section_light(writer, has_sky_light)
+    for section_states in &states {
+        let block_ids: Vec<u8> = section_states
+            .iter()
+            .map(|state| (state >> 4) as u8)
+            .collect();
+        writer.write_bytes(&block_ids)?;
+    }
+    for section_states in &states {
+        let metas: Vec<u8> = section_states
+            .iter()
+            .map(|state| (state & 0xF) as u8)
+            .collect();
+        writer.write_bytes(&pack_nibbles(&metas))?;
+    }
+    for _ in sections {
+        writer.write_bytes(&NO_BLOCK_LIGHT)?;
+    }
+    if has_sky_light {
+        for _ in sections {
+            writer.write_bytes(&FULL_SKY_LIGHT)?;
+        }
+    }
+    Ok(())
 }
 
 fn encode_v1_9_to_v1_12_section(
@@ -428,8 +498,7 @@ fn encode_v1_9_to_v1_12_section(
 ) -> Result<(), BinaryWriterError> {
     // The section already holds this version's native pre-Flattening ids
     // (block_id << 4 | metadata), so they can be paletted directly.
-    let legacy_ids: Vec<u32> = section_block_ids(section);
-    let (palette, palette_indices) = build_indirect_palette(&legacy_ids);
+    let (palette, palette_indices) = section_palette(section);
 
     let bits_per_block = bits_needed(palette.len()).clamp(4, 8) as u8;
     bits_per_block.encode(writer, protocol_version)?;
@@ -471,7 +540,7 @@ fn section_block_ids(section: &ChunkSection) -> Vec<u32> {
             palette,
             data,
         } => {
-            let indices = unpack_padded(data.inner(), *bits_per_entry, 4096);
+            let indices = unpack_padded(data, *bits_per_entry, 4096);
             indices
                 .into_iter()
                 .map(|index| {
@@ -489,24 +558,64 @@ fn section_block_ids(section: &ChunkSection) -> Vec<u32> {
     }
 }
 
-/// Builds a deduplicated palette (in first-occurrence order) for `ids`,
-/// alongside each id's index into that palette.
-fn build_indirect_palette(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let mut palette = Vec::<u32>::new();
-    let mut palette_indices = Vec::with_capacity(ids.len());
-
-    for &id in ids {
-        let index = palette
-            .iter()
-            .position(|&entry| entry == id)
-            .unwrap_or_else(|| {
-                palette.push(id);
-                palette.len() - 1
-            });
-        palette_indices.push(index as u32);
+/// A deduplicated palette of the section's native ids, alongside each block's
+/// index into that palette.
+///
+/// Indirect sections reuse their existing palette, merging entries that map
+/// to the same native id (e.g. blocks a version doesn't know becoming air),
+/// so no per-block palette search is needed.
+fn section_palette(section: &ChunkSection) -> (Vec<u32>, Vec<u32>) {
+    match &section.block_states {
+        PaletteContainer::SingleValued { value, .. } => (vec![value.inner() as u32], vec![0; 4096]),
+        PaletteContainer::Indirect {
+            bits_per_entry,
+            palette,
+            data,
+        } => {
+            let mut deduplicated = Vec::with_capacity(palette.inner().len());
+            let remap: Vec<u32> = palette
+                .inner()
+                .iter()
+                .map(|value| palette_index(&mut deduplicated, value.inner() as u32))
+                .collect();
+            let indices = unpack_padded(data, *bits_per_entry, 4096)
+                .into_iter()
+                .map(|index| {
+                    remap
+                        .get(index as usize)
+                        .copied()
+                        .unwrap_or_else(|| palette_index(&mut deduplicated, 0))
+                })
+                .collect();
+            (deduplicated, indices)
+        }
+        PaletteContainer::Direct { .. } => {
+            let mut palette = Vec::new();
+            let mut lookup = HashMap::new();
+            let indices = section_block_ids(section)
+                .into_iter()
+                .map(|id| {
+                    *lookup.entry(id).or_insert_with(|| {
+                        palette.push(id);
+                        (palette.len() - 1) as u32
+                    })
+                })
+                .collect();
+            (palette, indices)
+        }
     }
+}
 
-    (palette, palette_indices)
+/// Index of `id` in a small `palette`, appending it if missing.
+fn palette_index(palette: &mut Vec<u32>, id: u32) -> u32 {
+    let index = palette
+        .iter()
+        .position(|&entry| entry == id)
+        .unwrap_or_else(|| {
+            palette.push(id);
+            palette.len() - 1
+        });
+    index as u32
 }
 
 fn unpack_padded(data: &[u64], bits_per_entry: u8, entry_count: usize) -> Vec<u32> {
@@ -557,6 +666,23 @@ fn bits_needed(n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 16-section chunk whose bottom sections are filled with the given
+    /// native block ids (0 = air); the remaining sections are air.
+    fn chunk_with_sections(ids: &[i32]) -> ChunkData {
+        let mut chunk_data = ChunkData::void(VoidChunkContext {
+            chunk_x: 0,
+            chunk_z: 0,
+            biome_index: 1,
+            dimension_height: 256,
+            dimension_min_y: 0,
+            has_sky_light: true,
+        });
+        for (index, &id) in ids.iter().enumerate() {
+            chunk_data.fill_section(index, id);
+        }
+        chunk_data
+    }
 
     #[test]
     fn v1_14_and_v1_15_sections_include_block_count_without_inline_light() {
@@ -614,14 +740,8 @@ mod tests {
 
     #[test]
     fn v1_14_full_chunk_payload_encodes_biomes_as_ints() {
-        let chunk_data = ChunkData::void(VoidChunkContext {
-            chunk_x: 0,
-            chunk_z: 0,
-            biome_index: 1,
-            dimension_height: 256,
-            dimension_min_y: 0,
-            has_sky_light: true,
-        });
+        // One non-air section at the bottom; the 15 air sections are skipped.
+        let chunk_data = chunk_with_sections(&[1]);
         let mut writer = BinaryWriter::default();
 
         chunk_data
@@ -629,18 +749,72 @@ mod tests {
             .unwrap();
 
         let bytes = writer.into_inner();
-        let expected_payload_len = (16 * 2055) + (256 * 4);
+        let expected_payload_len = 2055 + (256 * 4);
         assert_eq!(&bytes[0..5], &[0x0A, 0x00, 0x00, 0x0C, 0x00]);
+        // VarInt(3079)
         let payload_len_offset = bytes
-            .windows(3)
-            .position(|window| window == [0xF0, 0x88, 0x02])
+            .windows(2)
+            .rposition(|window| window == [0x87, 0x18])
             .expect("missing 1.14 chunk payload length");
-        let payload_offset = payload_len_offset + 3;
+        let payload_offset = payload_len_offset + 2;
         assert_eq!(bytes.len(), payload_offset + expected_payload_len + 1);
         assert_eq!(
-            &bytes[payload_offset + (16 * 2055)..payload_offset + (16 * 2055) + 4],
+            &bytes[payload_offset + 2055..payload_offset + 2055 + 4],
             &[0, 0, 0, 1]
         );
+    }
+
+    #[test]
+    fn only_non_air_sections_are_in_the_legacy_mask() {
+        let chunk_data = chunk_with_sections(&[1, 0, 9]);
+        for version in [
+            ProtocolVersion::V1_7_6,
+            ProtocolVersion::V1_8,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_16_4,
+            ProtocolVersion::V1_17_1,
+        ] {
+            assert_eq!(chunk_data.section_mask(version), 0b101, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn void_chunks_keep_one_section_only_where_an_empty_mask_unloads() {
+        let chunk_data = chunk_with_sections(&[]);
+        for version in [ProtocolVersion::V1_7_6, ProtocolVersion::V1_8] {
+            assert_eq!(chunk_data.section_mask(version), 1, "{version:?}");
+        }
+        for version in [
+            ProtocolVersion::V1_9,
+            ProtocolVersion::V1_12_2,
+            ProtocolVersion::V1_14_4,
+            ProtocolVersion::V1_17_1,
+        ] {
+            assert_eq!(chunk_data.section_mask(version), 0, "{version:?}");
+        }
+    }
+
+    #[test]
+    fn v1_7_sections_group_each_array_type() {
+        // Two sent sections: ids for both, then metadata, block light, sky light.
+        let chunk_data = chunk_with_sections(&[1 << 4, 2 << 4 | 3]);
+        let mut writer = BinaryWriter::default();
+        encode_pre_v1_16_sections(
+            &chunk_data.sent_sections(ProtocolVersion::V1_7_6),
+            &mut writer,
+            ProtocolVersion::V1_7_6,
+            true,
+        )
+        .unwrap();
+
+        let bytes = writer.into_inner();
+        assert_eq!(bytes.len(), 2 * 10240);
+        assert!(bytes[..4096].iter().all(|&b| b == 1));
+        assert!(bytes[4096..8192].iter().all(|&b| b == 2));
+        assert!(bytes[8192..10240].iter().all(|&b| b == 0));
+        assert!(bytes[10240..12288].iter().all(|&b| b == 0x33));
+        assert!(bytes[12288..16384].iter().all(|&b| b == 0));
+        assert!(bytes[16384..].iter().all(|&b| b == 0xFF));
     }
 
     #[test]
@@ -745,6 +919,8 @@ mod tests {
 
     #[test]
     fn v1_8_full_chunk_payload_uses_packed_state_arrays_then_light() {
+        // A void chunk still sends its bottom section to 1.8 (an empty mask
+        // would unload the chunk).
         let chunk_data = ChunkData::void(VoidChunkContext {
             chunk_x: 0,
             chunk_z: 0,
@@ -760,28 +936,48 @@ mod tests {
             .unwrap();
 
         let bytes = writer.into_inner();
-        let payload_len = (16 * 8192) + (16 * 2048) + (16 * 2048) + 256;
-        assert_eq!(&bytes[0..3], &[0x80, 0x82, 0x0C]);
-        assert_eq!(bytes.len(), 3 + payload_len);
+        let payload_len = 8192 + 2048 + 2048 + 256;
+        assert_eq!(&bytes[0..2], &[0x80, 0x62]);
+        assert_eq!(bytes.len(), 2 + payload_len);
 
-        let payload = &bytes[3..];
+        let payload = &bytes[2..];
         assert!(
-            payload[..16 * 8192].iter().all(|&byte| byte == 0),
+            payload[..8192].iter().all(|&byte| byte == 0),
             "void 1.8 block state arrays must be air"
         );
         assert!(
-            payload[16 * 8192..(16 * 8192) + (16 * 2048)]
-                .iter()
-                .all(|&byte| byte == 0),
+            payload[8192..8192 + 2048].iter().all(|&byte| byte == 0),
             "void 1.8 block light arrays must be dark"
         );
         assert!(
-            payload[(16 * 8192) + (16 * 2048)..(16 * 8192) + (32 * 2048)]
+            payload[8192 + 2048..8192 + 4096]
                 .iter()
                 .all(|&byte| byte == 0xFF),
             "void 1.8 sky light arrays must be fully bright"
         );
         assert_eq!(payload[payload_len - 256], 1);
+    }
+
+    #[test]
+    fn v1_8_groups_block_states_then_light_across_sections() {
+        let chunk_data = chunk_with_sections(&[0, 1 << 4, 0, 2 << 4]);
+        let mut writer = BinaryWriter::default();
+
+        chunk_data
+            .encode_pre_v1_16(&mut writer, ProtocolVersion::V1_8)
+            .unwrap();
+
+        let bytes = writer.into_inner();
+        let payload = &bytes[3..];
+        assert_eq!(payload.len(), 2 * (8192 + 4096) + 256);
+        assert_eq!(&payload[..2], &[0x10, 0x00]);
+        assert_eq!(&payload[8192..8194], &[0x20, 0x00]);
+        assert!(payload[2 * 8192..2 * 8192 + 4096].iter().all(|&b| b == 0));
+        assert!(
+            payload[2 * 8192 + 4096..2 * 8192 + 8192]
+                .iter()
+                .all(|&b| b == 0xFF)
+        );
     }
 
     #[test]
@@ -821,14 +1017,7 @@ mod tests {
     fn v1_13_full_chunk_payload_encodes_biomes_as_ints() {
         // 1.13 changed the trailing biome array from 256 bytes to 256 ints. Sending
         // bytes leaves the client reading past the end of the chunk data buffer.
-        let chunk_data = ChunkData::void(VoidChunkContext {
-            chunk_x: 0,
-            chunk_z: 0,
-            biome_index: 1,
-            dimension_height: 256,
-            dimension_min_y: 0,
-            has_sky_light: true,
-        });
+        let chunk_data = chunk_with_sections(&[1]);
         let mut writer = BinaryWriter::default();
 
         chunk_data
@@ -836,11 +1025,12 @@ mod tests {
             .unwrap();
 
         let bytes = writer.into_inner();
-        let expected_payload_len = (16 * 6149) + (256 * 4);
-        assert_eq!(&bytes[0..3], &[0xD0, 0x88, 0x06]);
-        assert_eq!(bytes.len(), 3 + expected_payload_len + 1);
+        let expected_payload_len = 6149 + (256 * 4);
+        // VarInt(7173)
+        assert_eq!(&bytes[0..2], &[0x85, 0x38]);
+        assert_eq!(bytes.len(), 2 + expected_payload_len + 1);
         assert_eq!(
-            &bytes[3 + (16 * 6149)..3 + (16 * 6149) + 4],
+            &bytes[2 + 6149..2 + 6149 + 4],
             &[0, 0, 0, 1],
             "first biome must be encoded as a big-endian int"
         );

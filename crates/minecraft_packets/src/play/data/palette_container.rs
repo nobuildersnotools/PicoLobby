@@ -1,6 +1,7 @@
 use blocks_report::{BlocksReportId, InternalId, get_block_id};
 use minecraft_protocol::prelude::*;
 use pico_structures::prelude::{Palette, pack_direct};
+use std::sync::Arc;
 
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -15,7 +16,9 @@ pub enum PaletteContainer {
         bits_per_entry: u8,
         /// Mapping of IDs in the registry to indices of this array.
         palette: LengthPaddedVec<VarInt>,
-        data: LengthPaddedVec<u64>,
+        /// Shared with the world's section, which is already packed with the
+        /// same bits per entry.
+        data: Arc<[u64]>,
     },
     /// Registry IDs are stored directly as entries in the Data Array.
     Direct {
@@ -62,7 +65,7 @@ impl PaletteContainer {
                 Self::Indirect {
                     bits_per_entry: *bits_per_entry,
                     palette: LengthPaddedVec::new(global_palette),
-                    data: LengthPaddedVec::new(packed_data.clone()),
+                    data: Arc::clone(packed_data),
                 }
             }
             Palette::Direct { internal_data } => {
@@ -97,7 +100,9 @@ impl EncodePacket for PaletteContainer {
                 {
                     4u8.encode(writer, protocol_version)?;
                     LengthPaddedVec::new(vec![value.clone()]).encode(writer, protocol_version)?;
-                    LengthPaddedVec::new(vec![0u64; 256]).encode(writer, protocol_version)?;
+                    // 4096 entries * 4 bits = 256 longs, all palette index 0.
+                    VarInt::new(256).encode(writer, protocol_version)?;
+                    writer.write_bytes(&[0u8; 256 * 8])?;
                     return Ok(());
                 }
 
@@ -114,10 +119,11 @@ impl EncodePacket for PaletteContainer {
             } => {
                 bits_per_entry.encode(writer, protocol_version)?;
                 palette.encode(writer, protocol_version)?;
-                if protocol_version.is_after_inclusive(ProtocolVersion::V1_21_5) {
-                    data.inner().encode(writer, protocol_version)?;
-                } else {
-                    data.encode(writer, protocol_version)?;
+                if protocol_version.is_before_inclusive(ProtocolVersion::V1_21_4) {
+                    VarInt::new(i32::try_from(data.len())?).encode(writer, protocol_version)?;
+                }
+                for word in data.iter() {
+                    word.encode(writer, protocol_version)?;
                 }
             }
             PaletteContainer::Direct {

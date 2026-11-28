@@ -153,6 +153,7 @@ impl CircularChunkPacketIterator {
     fn legacy_light_update_packet(
         &self,
         chunk_context: VoidChunkContext,
+        highest_block_section: Option<usize>,
     ) -> Option<PacketRegistry> {
         if !self
             .protocol_version
@@ -183,6 +184,7 @@ impl CircularChunkPacketIterator {
                     sky_light,
                     block_light,
                     chunk_context.dimension_height,
+                    highest_block_section,
                 ),
                 _ => LightUpdatePacket::new_void(
                     chunk_context.chunk_x,
@@ -227,7 +229,9 @@ impl Iterator for CircularChunkPacketIterator {
             ),
         };
 
-        if let Some(light_update_packet) = self.legacy_light_update_packet(chunk_context) {
+        if let Some(light_update_packet) =
+            self.legacy_light_update_packet(chunk_context, packet.highest_non_air_section())
+        {
             self.pending_packets.push_back(light_update_packet);
         }
 

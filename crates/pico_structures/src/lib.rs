@@ -13,5 +13,7 @@ pub mod prelude {
     pub use crate::palette::Palette;
     pub use crate::schematic::{Schematic, SchematicError};
     pub use crate::schematic_file::SchematicFile;
-    pub use crate::world::{LightSection, World, WorldLoadingError};
+    pub use crate::world::{
+        LightSection, World, WorldLoadingError, is_uniform_light, uniform_light_section,
+    };
 }

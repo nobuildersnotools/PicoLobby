@@ -16,7 +16,7 @@ use thiserror::Error;
 /// A section is immutable after the world is built, so an atomically shared
 /// slice stores the same bytes as a `Vec` without retaining capacity metadata;
 /// uniform sections can additionally share their backing allocation.
-pub type LightSection = Arc<[i8]>;
+pub type LightSection = Arc<[u8]>;
 
 pub struct World {
     world_sections: Vec<Palette>,
@@ -348,7 +348,7 @@ impl World {
                 let mut sections = Vec::with_capacity(size_in_chunks.y() as usize);
 
                 for section_y in 0..size_in_chunks.y() {
-                    let mut light_data = vec![0i8; 2048];
+                    let mut light_data = vec![0u8; 2048];
                     let section_base_y = section_y * 16;
 
                     for local_y in 0..16 {
@@ -379,9 +379,9 @@ impl World {
                                 let is_high_nibble = (index % 2) == 1;
 
                                 if is_high_nibble {
-                                    light_data[byte_index] |= (light_level << 4) as i8;
+                                    light_data[byte_index] |= light_level << 4;
                                 } else {
-                                    light_data[byte_index] |= light_level as i8;
+                                    light_data[byte_index] |= light_level;
                                 }
                             }
                         }
@@ -390,7 +390,7 @@ impl World {
                     // Empty block-light sections and fully-lit sky sections are
                     // common in a static lobby. Share those immutable arrays
                     // instead of retaining one 2 KiB allocation per section.
-                    let uniform_byte = (default_light | (default_light << 4)) as i8;
+                    let uniform_byte = default_light | (default_light << 4);
                     if light_data.iter().all(|&byte| byte == uniform_byte) {
                         sections.push(shared_light_section(default_light));
                     } else {
@@ -480,14 +480,31 @@ impl World {
     }
 }
 
+/// Returns true when every light value in `section` is `level` (0–15).
+///
+/// Uniform 0 and 15 sections built by [`World`] share one allocation, so the
+/// common case is a pointer comparison rather than a 2 KiB scan.
+pub fn is_uniform_light(section: &[u8], level: u8) -> bool {
+    if matches!(level, 0 | 15) && std::ptr::eq(section, &*shared_light_section(level)) {
+        return true;
+    }
+    let byte = (level & 0xF) | (level << 4);
+    section.iter().all(|&value| value == byte)
+}
+
+/// The shared all-zero (`level` 0) or fully-lit (`level` 15) light section.
+pub fn uniform_light_section(level: u8) -> LightSection {
+    shared_light_section(level)
+}
+
 fn shared_light_section(default_light: u8) -> LightSection {
-    static EMPTY: OnceLock<Arc<[i8]>> = OnceLock::new();
-    static FULL: OnceLock<Arc<[i8]>> = OnceLock::new();
+    static EMPTY: OnceLock<LightSection> = OnceLock::new();
+    static FULL: OnceLock<LightSection> = OnceLock::new();
 
     match default_light {
-        0 => Arc::clone(EMPTY.get_or_init(|| vec![0i8; 2048].into_boxed_slice().into())),
-        15 => Arc::clone(FULL.get_or_init(|| vec![-1i8; 2048].into_boxed_slice().into())),
-        _ => Arc::from(vec![(default_light | (default_light << 4)) as i8; 2048]),
+        0 => Arc::clone(EMPTY.get_or_init(|| vec![0u8; 2048].into())),
+        15 => Arc::clone(FULL.get_or_init(|| vec![0xFFu8; 2048].into())),
+        _ => Arc::from(vec![default_light | (default_light << 4); 2048]),
     }
 }
 
