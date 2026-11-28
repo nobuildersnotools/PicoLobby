@@ -6,10 +6,10 @@ use minecraft_protocol::prelude::*;
 pub struct LoginSuccessPacket {
     uuid: UuidAsString,
     username: String,
-    #[pvn(735..)]
+    #[protocol_version(min = V1_16)]
     properties: LengthPaddedVec<Property>,
     /// Introduced in 26.2 (protocol 776): a per-session UUID.
-    #[pvn(776..)]
+    #[protocol_version(min = V26_2)]
     session_id: UuidAsLongs,
 }
 

@@ -8,10 +8,10 @@ pub struct LightUpdatePacket {
     chunk_x: VarInt,
     chunk_z: VarInt,
 
-    #[pvn(735..757)]
+    #[protocol_version(min = V1_16, max = V1_17_1)]
     trust_edges: bool,
 
-    #[pvn(477..757)]
+    #[protocol_version(min = V1_14, max = V1_17_1)]
     legacy_light_data: LegacyLightData,
 }
 

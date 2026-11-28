@@ -3,12 +3,12 @@ use minecraft_protocol::prelude::*;
 #[derive(Default, PacketIn)]
 pub struct LoginStartPacket {
     pub name: String,
-    #[pvn(759..761)]
+    #[protocol_version(min = V1_19, max = V1_19_1)]
     #[allow(dead_code)]
     sig_data: Optional<SigData>,
-    #[pvn(760..764)]
+    #[protocol_version(min = V1_19_1, max = V1_20)]
     profile_uuid: Optional<Uuid>,
-    #[pvn(764..)]
+    #[protocol_version(min = V1_20_2)]
     v1_20_2_player_uuid: Uuid,
 }
 

@@ -4,9 +4,9 @@ use minecraft_protocol::prelude::*;
 pub struct ServerDataPacket {
     motd: Optional<String>,
     icon: Optional<String>,
-    #[pvn(759..761)]
+    #[protocol_version(min = V1_19, max = V1_19_1)]
     previews_chat: bool,
-    #[pvn(760..)]
+    #[protocol_version(min = V1_19_1)]
     enforces_secure_chat: bool,
 }
 

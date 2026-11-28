@@ -8,9 +8,9 @@ pub struct ClientInformationPacket {
     chat_colors: bool,
     displayed_skin_parts: u8,
     main_hand: VarInt,
-    #[pvn(755..)]
+    #[protocol_version(min = V1_17)]
     text_filtering_enabled: bool,
-    #[pvn(757..)]
+    #[protocol_version(min = V1_18)]
     allows_server_listings: bool,
 }
 

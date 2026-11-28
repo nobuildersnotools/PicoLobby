@@ -160,13 +160,13 @@ impl EncodePacket for Player {
 struct AddPlayer {
     name: String,
     properties: LengthPaddedVec<Property>,
-    #[pvn(..761)]
+    #[protocol_version(max = V1_19_1)]
     game_mode: VarInt,
-    #[pvn(..761)]
+    #[protocol_version(max = V1_19_1)]
     ping: VarInt,
-    #[pvn(..761)]
+    #[protocol_version(max = V1_19_1)]
     display_name: Optional<Component>,
-    #[pvn(759..761)]
+    #[protocol_version(min = V1_19, max = V1_19_1)]
     sig_data: Optional<SigData>,
 }
 
