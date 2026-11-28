@@ -9,6 +9,9 @@ pico_registries = { path = "../pico_registries" }
 protocol_version = { path = "../../crates/protocol_version" }
 phf = { workspace = true }
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [build-dependencies]
 protocol_version = { path = "../../crates/protocol_version" }
 pico_registries = { path = "../pico_registries" }

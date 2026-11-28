@@ -1,36 +1,107 @@
 use pico_registries::Identifier;
 use pico_registries::registry_provider::{Dimension, RegistryProvider, RuntimeRegistryProvider};
 use protocol_version::protocol_version::ProtocolVersion;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+/// Path of `ProtocolVersion` as seen from the generated module.
+const PV: &str = "::protocol_version::protocol_version::ProtocolVersion";
+
+/// Writes binary blobs to `OUT_DIR` once per unique content and returns the
+/// name of a `static` that refers to it.
 struct BlobWriter {
     out_dir: PathBuf,
-    counter: usize,
+    by_content: HashMap<Vec<u8>, String>,
+    statics: String,
 }
 
 impl BlobWriter {
     fn new(out_dir: &str) -> Self {
         Self {
             out_dir: PathBuf::from(out_dir),
-            counter: 0,
+            by_content: HashMap::new(),
+            statics: String::new(),
         }
     }
 
-    fn save_blob(&mut self, data: &[u8]) -> std::io::Result<String> {
-        let filename = format!("blob_{}.bin", self.counter);
-        self.counter += 1;
-
-        let path = self.out_dir.join(&filename);
-        fs::write(&path, data)?;
-
-        Ok(format!(
-            "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{filename}\"))"
-        ))
+    fn save_blob(&mut self, data: &[u8]) -> anyhow::Result<String> {
+        if let Some(name) = self.by_content.get(data) {
+            return Ok(name.clone());
+        }
+        let index = self.by_content.len();
+        let filename = format!("blob_{index}.bin");
+        fs::write(self.out_dir.join(&filename), data)?;
+        let name = format!("BLOB_{index}");
+        writeln!(
+            self.statics,
+            "static {name}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{filename}\"));"
+        )?;
+        self.by_content.insert(data.to_vec(), name.clone());
+        Ok(name)
     }
+}
+
+/// Emits each unique literal once as a named `static` and returns its name.
+struct StaticPool {
+    prefix: &'static str,
+    ty: &'static str,
+    by_literal: HashMap<String, String>,
+    statics: String,
+}
+
+impl StaticPool {
+    fn new(prefix: &'static str, ty: &'static str) -> Self {
+        Self {
+            prefix,
+            ty,
+            by_literal: HashMap::new(),
+            statics: String::new(),
+        }
+    }
+
+    fn intern(&mut self, literal: String) -> anyhow::Result<String> {
+        if let Some(name) = self.by_literal.get(&literal) {
+            return Ok(name.clone());
+        }
+        let name = format!("{}_{}", self.prefix, self.by_literal.len());
+        writeln!(self.statics, "static {name}: {} = {literal};", self.ty)?;
+        self.by_literal.insert(literal, name.clone());
+        Ok(name)
+    }
+}
+
+/// Writes `pub fn {fn_name}(version) -> Option<{ret}>` as a `match` that groups
+/// versions sharing the same value expression into one arm.
+fn write_version_match(
+    w: &mut impl Write,
+    fn_name: &str,
+    ret: &str,
+    entries: &[(ProtocolVersion, String)],
+) -> anyhow::Result<()> {
+    // Group by value, keeping first-seen order for stable output.
+    let mut groups: Vec<(&str, Vec<ProtocolVersion>)> = Vec::new();
+    for (version, value) in entries {
+        if let Some((_, versions)) = groups.iter_mut().find(|(v, _)| v == value) {
+            versions.push(*version);
+        } else {
+            groups.push((value, vec![*version]));
+        }
+    }
+
+    writeln!(
+        w,
+        "#[must_use]\npub fn {fn_name}(version: {PV}) -> Option<{ret}> {{\n    match version {{"
+    )?;
+    for (value, versions) in groups {
+        let pattern: Vec<String> = versions.iter().map(|v| format!("{PV}::{v:?}")).collect();
+        writeln!(w, "        {} => Some({value}),", pattern.join(" | "))?;
+    }
+    writeln!(w, "        _ => None,\n    }}\n}}\n")?;
+    Ok(())
 }
 
 fn versions_with_registries() -> impl Iterator<Item = &'static ProtocolVersion> {
@@ -56,6 +127,7 @@ fn main() -> anyhow::Result<()> {
     build_registry_data_map(&mut file, &mut blob_writer)?;
     build_tagged_registries_map(&mut file)?;
     build_item_id_map(&mut file)?;
+    file.write_all(blob_writer.statics.as_bytes())?;
 
     Ok(())
 }
@@ -120,21 +192,11 @@ fn build_biome_map(w: &mut impl Write) -> anyhow::Result<()> {
     for version in versions_with_registries() {
         let registry_provider = load_registry_provider(*version)?;
         if let Ok(id) = registry_provider.get_biome_protocol_id(&plains_id) {
-            entries.push((ver_key(*version), id.to_string()));
+            entries.push((*version, id.to_string()));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    for (k, v) in &entries {
-        map.entry(k, v);
-    }
-
-    writeln!(
-        w,
-        "pub static BIOME_IDS: phf::Map<&'static str, u32> = \n{};\n",
-        map.build()
-    )?;
-    Ok(())
+    write_version_match(w, "plains_biome_id", "u32", &entries)
 }
 
 const DIMENSIONS: &[(&str, Dimension)] = &[
@@ -145,13 +207,15 @@ const DIMENSIONS: &[(&str, Dimension)] = &[
 
 fn build_per_version_dim_map<F>(
     w: &mut impl Write,
-    map_name: &str,
-    struct_type_name: &str,
+    fn_name: &str,
+    struct_type_name: &'static str,
+    prefix: &'static str,
     mut value_generator: F,
 ) -> anyhow::Result<()>
 where
     F: FnMut(ProtocolVersion, Dimension) -> anyhow::Result<String>,
 {
+    let mut pool = StaticPool::new(prefix, struct_type_name);
     let mut entries = Vec::new();
 
     for version in versions_with_registries() {
@@ -164,53 +228,53 @@ where
 
         if let Ok(fields) = field_results {
             let struct_lit = format!("{} {{ {} }}", struct_type_name, fields.join(", "));
-            entries.push((ver_key(*version), struct_lit));
+            let name = pool.intern(struct_lit)?;
+            entries.push((*version, format!("&{name}")));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    for (k, v) in &entries {
-        map.entry(k, v);
-    }
-
-    writeln!(
+    w.write_all(pool.statics.as_bytes())?;
+    write_version_match(
         w,
-        "pub static {}: phf::Map<&'static str, {}> = \n{};\n",
-        map_name,
-        struct_type_name,
-        map.build()
-    )?;
-
-    Ok(())
+        fn_name,
+        &format!("&'static {struct_type_name}"),
+        &entries,
+    )
 }
 
 fn build_dimension_codec_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::Result<()> {
     build_per_version_dim_map(
         w,
-        "DIMENSION_CODECS",
+        "dimension_codecs",
         "StaticDimensionCodecs",
+        "DIMENSION_CODECS",
         |ver, dim| {
             let registry_provider = load_registry_provider(ver)?;
             let codec = registry_provider.get_dimension_codec_v1_16_2(dim)?;
-            let blob_id = bw.save_blob(&codec)?;
-            Ok(blob_id)
+            bw.save_blob(&codec)
         },
     )
 }
 
 fn build_dimension_info_map(w: &mut impl Write) -> anyhow::Result<()> {
-    build_per_version_dim_map(w, "DIMENSION_INFOS", "StaticDimensionInfos", |ver, dim| {
-        let registry_provider = load_registry_provider(ver)?;
-        let info = registry_provider.get_dimension_info(dim)?;
+    build_per_version_dim_map(
+        w,
+        "dimension_infos",
+        "StaticDimensionInfos",
+        "DIMENSION_INFOS",
+        |ver, dim| {
+            let registry_provider = load_registry_provider(ver)?;
+            let info = registry_provider.get_dimension_info(dim)?;
 
-        Ok(format!(
-            "StaticDimensionInfo {{ height: {}, min_y: {}, protocol_id: {}, registry_key: {:?} }}",
-            info.height,
-            info.min_y,
-            info.protocol_id,
-            info.registry_key.to_string()
-        ))
-    })
+            Ok(format!(
+                "StaticDimensionInfo {{ height: {}, min_y: {}, protocol_id: {}, registry_key: {:?} }}",
+                info.height,
+                info.min_y,
+                info.protocol_id,
+                info.registry_key.to_string()
+            ))
+        },
+    )
 }
 
 fn build_registry_codec_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::Result<()> {
@@ -219,25 +283,17 @@ fn build_registry_codec_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::
     for version in versions_with_registries() {
         let registry_provider = load_registry_provider(*version)?;
         if let Ok(bytes) = registry_provider.get_registry_codec_v1_16() {
-            let code = bw.save_blob(&bytes)?;
-            entries.push((ver_key(*version), code));
+            entries.push((*version, bw.save_blob(&bytes)?));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    for (k, v) in &entries {
-        map.entry(k, v);
-    }
-
-    writeln!(
-        w,
-        "pub static REGISTRY_CODECS: phf::Map<&'static str, &'static [u8]> = \n{};\n",
-        map.build()
-    )?;
-    Ok(())
+    write_version_match(w, "registry_codec", "&'static [u8]", &entries)
 }
 
 fn build_registry_data_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::Result<()> {
+    let mut entry_pool = StaticPool::new("REGISTRY_DATA_ENTRIES", "&[StaticRegistryDataEntry]");
+    let mut version_pool =
+        StaticPool::new("REGISTRY_DATA", "&[(&str, &[StaticRegistryDataEntry])]");
     let mut entries = Vec::new();
 
     for version in versions_with_registries() {
@@ -247,8 +303,8 @@ fn build_registry_data_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::R
             write!(vec_str, "&[")?;
 
             for (ident, inner_entries) in data {
-                write!(vec_str, "({:?}, &[", ident.thing)?;
-
+                let mut entries_str = String::new();
+                write!(entries_str, "&[")?;
                 for entry in inner_entries {
                     let nbt_code = match &entry.nbt_bytes {
                         Some(nbt_bytes) => format!("Some({})", bw.save_blob(nbt_bytes)?),
@@ -256,33 +312,35 @@ fn build_registry_data_map(w: &mut impl Write, bw: &mut BlobWriter) -> anyhow::R
                     };
 
                     write!(
-                        vec_str,
+                        entries_str,
                         "StaticRegistryDataEntry {{ entry_id: {:?}, nbt_bytes: {nbt_code} }},",
                         entry.entry_id.thing
                     )?;
                 }
-                write!(vec_str, "]),")?;
+                write!(entries_str, "]")?;
+                let entries_name = entry_pool.intern(entries_str)?;
+                write!(vec_str, "({:?}, {entries_name}),", ident.thing)?;
             }
             write!(vec_str, "]")?;
 
-            entries.push((ver_key(*version), vec_str));
+            entries.push((*version, version_pool.intern(vec_str)?));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    for (k, v) in &entries {
-        map.entry(k, v);
-    }
-
-    writeln!(
+    w.write_all(entry_pool.statics.as_bytes())?;
+    w.write_all(version_pool.statics.as_bytes())?;
+    write_version_match(
         w,
-        "pub static REGISTRY_DATA: phf::Map<&'static str, &'static [(&'static str, &'static [StaticRegistryDataEntry])]> = \n{};\n",
-        map.build()
-    )?;
-    Ok(())
+        "registry_data",
+        "&'static [(&'static str, &'static [StaticRegistryDataEntry])]",
+        &entries,
+    )
 }
 
 fn build_tagged_registries_map(w: &mut impl Write) -> anyhow::Result<()> {
+    let mut ids_pool = StaticPool::new("TAG_IDS", "&[u32]");
+    let mut tags_pool = StaticPool::new("TAGS", "&[StaticRegistryTag]");
+    let mut version_pool = StaticPool::new("TAGGED_REGISTRIES", "&[StaticTaggedRegistry]");
     let mut entries = Vec::new();
 
     for version in versions_with_registries() {
@@ -292,44 +350,39 @@ fn build_tagged_registries_map(w: &mut impl Write) -> anyhow::Result<()> {
             write!(vec_str, "&[")?;
 
             for reg in registries {
-                write!(
-                    vec_str,
-                    "StaticTaggedRegistry {{ registry_id: {:?}, tags: &[",
-                    reg.registry_id.thing
-                )?;
-
+                let mut tags_str = String::new();
+                write!(tags_str, "&[")?;
                 for tag in reg.tags {
-                    // ids are Vec<u32>. Writing these as text `&[1, 2]` is usually acceptable
-                    // compared to u8 arrays, as the token count is 1/4th.
+                    let ids_name = ids_pool.intern(format!("&{:?}", tag.ids))?;
                     write!(
-                        vec_str,
-                        "StaticRegistryTag {{ identifier: {:?}, ids: &{:?} }},",
-                        tag.identifier.thing, tag.ids
+                        tags_str,
+                        "StaticRegistryTag {{ identifier: {:?}, ids: {ids_name} }},",
+                        tag.identifier.thing
                     )?;
                 }
-                write!(vec_str, "] }},")?;
+                write!(tags_str, "]")?;
+                let tags_name = tags_pool.intern(tags_str)?;
+                write!(
+                    vec_str,
+                    "StaticTaggedRegistry {{ registry_id: {:?}, tags: {tags_name} }},",
+                    reg.registry_id.thing
+                )?;
             }
             write!(vec_str, "]")?;
 
-            entries.push((ver_key(*version), vec_str));
+            entries.push((*version, version_pool.intern(vec_str)?));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    for (k, v) in &entries {
-        map.entry(k, v);
-    }
-
-    writeln!(
+    w.write_all(ids_pool.statics.as_bytes())?;
+    w.write_all(tags_pool.statics.as_bytes())?;
+    w.write_all(version_pool.statics.as_bytes())?;
+    write_version_match(
         w,
-        "pub static TAGGED_REGISTRIES: phf::Map<&'static str, &'static [StaticTaggedRegistry]> = \n{};\n",
-        map.build()
-    )?;
-    Ok(())
-}
-
-fn ver_key(v: ProtocolVersion) -> String {
-    format!("{v:?}")
+        "tagged_registries",
+        "&'static [StaticTaggedRegistry]",
+        &entries,
+    )
 }
 
 /// Returns the base path to `data/generated/`.
@@ -376,52 +429,85 @@ fn read_item_registry(
     Ok(result)
 }
 
-/// Emits a flat `phf::Map` keyed by `"VersionKey|minecraft:identifier"` → `i32`.
+/// Emits `ITEM_INDEX` (identifier → row, deduplicated across versions) and
+/// `item_id_column(version)` returning that version's `&[i16]` id column, where
+/// `-1` marks an item absent from the version.
 ///
-/// Only versions that have their own item report are included as source keys;
+/// Only versions that have their own item report get a column;
 /// `ITEM_ID_VERSIONS` lists them, newest first, so callers can map any other
 /// version to the nearest older table.
 fn build_item_id_map(w: &mut impl Write) -> anyhow::Result<()> {
     let generated_root = generated_data_root()?;
 
-    // Collect all (key, value_string) pairs first so they outlive the map builder.
-    let mut all_entries: Vec<(String, String)> = Vec::new();
-    let mut versions_with_items: Vec<ProtocolVersion> = Vec::new();
+    let mut per_version: Vec<(ProtocolVersion, Vec<(String, i32)>)> = Vec::new();
     for version in ProtocolVersion::ALL_VERSION {
         let items = read_item_registry(&generated_root, *version)?;
-        if items.is_empty() {
-            continue;
-        }
-        versions_with_items.push(*version);
-        let vk = ver_key(*version);
-        for (identifier, protocol_id) in items {
-            all_entries.push((format!("{vk}|{identifier}"), protocol_id.to_string()));
+        if !items.is_empty() {
+            per_version.push((*version, items));
         }
     }
 
-    let mut map = phf_codegen::Map::new();
-    let count = all_entries.len();
-    for (key, value_str) in &all_entries {
-        map.entry(key.as_str(), value_str.as_str());
+    // Deterministic row order: sorted identifiers.
+    let mut rows: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, items) in &per_version {
+        for (identifier, _) in items {
+            rows.insert(identifier, 0);
+        }
+    }
+    for (row, slot) in rows.values_mut().enumerate() {
+        *slot = row;
     }
 
+    let mut index = phf_codegen::Map::new();
+    let row_literals: Vec<(&str, String)> = rows
+        .iter()
+        .map(|(identifier, row)| (*identifier, row.to_string()))
+        .collect();
+    for (identifier, row) in &row_literals {
+        index.entry(*identifier, row.as_str());
+    }
     writeln!(
         w,
-        "// {count} item-version entries\npub static ITEM_IDS: phf::Map<&'static str, i32> = \n{};\n",
-        map.build()
+        "// {} distinct item identifiers\npub static ITEM_INDEX: phf::Map<&'static str, u16> = \n{};\n",
+        rows.len(),
+        index.build()
     )?;
 
+    let mut pool = StaticPool::new("ITEM_IDS", "[i16; ITEM_COUNT]");
+    let mut entries = Vec::new();
+    for (version, items) in &per_version {
+        let mut column = vec![-1_i16; rows.len()];
+        for (identifier, id) in items {
+            let id = i16::try_from(*id)
+                .map_err(|_| anyhow::anyhow!("item id {id} of {identifier} overflows i16"))?;
+            if id < 0 {
+                anyhow::bail!("negative item id {id} for {identifier}");
+            }
+            if let Some(slot) = rows
+                .get(identifier.as_str())
+                .and_then(|row| column.get_mut(*row))
+            {
+                *slot = id;
+            }
+        }
+        let name = pool.intern(format!("{column:?}"))?;
+        entries.push((*version, format!("&{name}")));
+    }
+
+    let mut versions_with_items: Vec<ProtocolVersion> =
+        per_version.iter().map(|(version, _)| *version).collect();
     versions_with_items.sort_by(|a, b| b.cmp(a));
     writeln!(
         w,
-        "pub static ITEM_ID_VERSIONS: &[protocol_version::protocol_version::ProtocolVersion] = &[{}];\n",
+        "pub static ITEM_ID_VERSIONS: &[{PV}] = &[{}];\n",
         versions_with_items
             .iter()
-            .map(|version| format!(
-                "protocol_version::protocol_version::ProtocolVersion::{version:?}"
-            ))
+            .map(|version| format!("{PV}::{version:?}"))
             .collect::<Vec<_>>()
             .join(", ")
     )?;
-    Ok(())
+
+    writeln!(w, "const ITEM_COUNT: usize = {};", rows.len())?;
+    w.write_all(pool.statics.as_bytes())?;
+    write_version_match(w, "item_id_column", "&'static [i16]", &entries)
 }
