@@ -18,3 +18,6 @@ serde_json = { workspace = true }
 blocks_report_data = { path = "../blocks_report_data" }
 minecraft_protocol = { path = "../minecraft_protocol" }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

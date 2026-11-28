@@ -1,7 +1,7 @@
 use blocks_report_data::report_mapping::BlocksReportId;
 use protocol_version::protocol_version::ProtocolVersion;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::DirEntry;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -16,7 +16,7 @@ pub struct BlocksReport {
 #[derive(Debug, Deserialize)]
 pub struct BlockData {
     #[serde(flatten)]
-    pub blocks: HashMap<String, Block>,
+    pub blocks: BTreeMap<String, Block>,
 }
 
 #[derive(Debug, Deserialize)]

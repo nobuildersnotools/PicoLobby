@@ -4,7 +4,7 @@ use blocks_report_data::internal_mapping::{
     InternalBlockMapping, InternalId, InternalMapping, InternalProperties, InternalState, StateData,
 };
 use minecraft_protocol::prelude::LengthPaddedVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 pub fn build_internal_id_mapping(blocks_reports: &[BlocksReport]) -> InternalMapping {
     let mut state_registry: HashMap<(String, LengthPaddedVec<InternalProperties>), InternalId> =
@@ -34,7 +34,7 @@ pub fn build_internal_id_mapping(blocks_reports: &[BlocksReport]) -> InternalMap
     }
 
     // 2. Group the registered states by block name and build the final mappings
-    let mut grouped_states: HashMap<String, Vec<InternalState>> = HashMap::new();
+    let mut grouped_states: BTreeMap<String, Vec<InternalState>> = BTreeMap::new();
 
     for ((name, properties), internal_id) in state_registry {
         let is_transparent = is_transparent(&name);
@@ -45,7 +45,9 @@ pub fn build_internal_id_mapping(blocks_reports: &[BlocksReport]) -> InternalMap
         });
     }
 
-    let mapping_set = grouped_states
+    // Block names are unique and iterated in sorted order, so the output (and
+    // every internal id) is deterministic across builds.
+    let mapping = grouped_states
         .into_iter()
         .map(|(name, mut states)| {
             let is_transparent = is_transparent(&name);
@@ -73,10 +75,6 @@ pub fn build_internal_id_mapping(blocks_reports: &[BlocksReport]) -> InternalMap
                 ),
             }
         })
-        .collect::<HashSet<InternalBlockMapping>>();
-
-    let mapping = mapping_set
-        .into_iter()
         .collect::<Vec<InternalBlockMapping>>();
     InternalMapping {
         mapping: LengthPaddedVec::new(mapping),

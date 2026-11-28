@@ -7,7 +7,7 @@ use pico_registries::{Error, Result};
 use protocol_version::protocol_version::ProtocolVersion;
 use std::borrow::Cow;
 
-#[allow(clippy::unreadable_literal)]
+#[allow(clippy::unreadable_literal, clippy::missing_const_for_fn)]
 mod precomputed {
     include!(concat!(env!("OUT_DIR"), "/precomputed_registries.rs"));
 }
@@ -37,28 +37,29 @@ impl PrecomputedRegistries {
         let source = precomputed::ITEM_ID_VERSIONS
             .iter()
             .find(|candidate| version.is_after_inclusive(**candidate))?;
-        let key = format!("{source:?}|{identifier}");
-        precomputed::ITEM_IDS.get(key.as_str()).copied()
+        let column = precomputed::item_id_column(*source)?;
+        let row = *precomputed::ITEM_INDEX.get(identifier)?;
+        let item_id = *column.get(usize::from(row))?;
+        (item_id >= 0).then_some(i32::from(item_id))
     }
 }
 
 impl RegistryProvider for PrecomputedRegistries {
     fn get_biome_protocol_id(&self, biome_identifier: &Identifier) -> Result<u32> {
-        if &biome_identifier.to_string() != "minecraft:plains" {
+        // Same as `biome_identifier.to_string() == "minecraft:plains"`, without allocating.
+        let is_plains = "minecraft:plains"
+            .strip_prefix(biome_identifier.namespace.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            == Some(biome_identifier.thing.as_str());
+        if !is_plains {
             return Err(Error::UnsupportedBiome);
         }
 
-        let key = format!("{:?}", self.protocol_version);
-        precomputed::BIOME_IDS
-            .get(&key)
-            .copied()
-            .ok_or(Error::BiomeIdUnsupportedVersion)
+        precomputed::plains_biome_id(self.protocol_version).ok_or(Error::BiomeIdUnsupportedVersion)
     }
 
     fn get_dimension_codec_v1_16_2(&self, dimension: Dimension) -> Result<Cow<'static, [u8]>> {
-        let key = format!("{:?}", self.protocol_version);
-        let codecs = precomputed::DIMENSION_CODECS
-            .get(&key)
+        let codecs = precomputed::dimension_codecs(self.protocol_version)
             .ok_or(Error::DimensionCodecUnsupportedVersion)?;
 
         let slice = match dimension {
@@ -71,17 +72,13 @@ impl RegistryProvider for PrecomputedRegistries {
     }
 
     fn get_registry_codec_v1_16(&self) -> Result<Cow<'static, [u8]>> {
-        let key = format!("{:?}", self.protocol_version);
-        precomputed::REGISTRY_CODECS
-            .get(&key)
-            .map(|s| Cow::Borrowed(*s))
+        precomputed::registry_codec(self.protocol_version)
+            .map(Cow::Borrowed)
             .ok_or(Error::RegistryCodecUnsupportedVersion)
     }
 
     fn get_dimension_info(&self, dimension_identifier: Dimension) -> Result<DimensionInfo> {
-        let key = format!("{:?}", self.protocol_version);
-        let codecs = precomputed::DIMENSION_INFOS
-            .get(&key)
+        let codecs = precomputed::dimension_infos(self.protocol_version)
             .ok_or(Error::DimensionInfoUnsupportedVersion)?;
 
         let info = match dimension_identifier {
@@ -99,9 +96,7 @@ impl RegistryProvider for PrecomputedRegistries {
     }
 
     fn get_registry_data_v1_20_5(&self) -> Result<Vec<(Identifier, Vec<RegistryDataEntry>)>> {
-        let key = format!("{:?}", self.protocol_version);
-        let static_data = precomputed::REGISTRY_DATA
-            .get(&key)
+        let static_data = precomputed::registry_data(self.protocol_version)
             .ok_or(Error::RegistryDataUnsupportedVersion)?;
 
         let result = static_data
@@ -123,9 +118,7 @@ impl RegistryProvider for PrecomputedRegistries {
     }
 
     fn get_tagged_registries(&self) -> Result<Vec<TaggedRegistry>> {
-        let key = format!("{:?}", self.protocol_version);
-        let static_data = precomputed::TAGGED_REGISTRIES
-            .get(&key)
+        let static_data = precomputed::tagged_registries(self.protocol_version)
             .ok_or(Error::TaggedRegistriesUnsupportedVersion)?;
 
         let result = static_data
@@ -146,6 +139,9 @@ impl RegistryProvider for PrecomputedRegistries {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod fingerprint_tests;
 
 #[cfg(test)]
 #[allow(clippy::disallowed_macros)]
