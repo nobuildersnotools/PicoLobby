@@ -24,8 +24,12 @@ use minecraft_packets::play::{LobbySlot, VoidChunkContext};
 use minecraft_protocol::prelude::{Dimension, ProtocolVersion, State, Uuid};
 use net::raw_packet::RawPacket;
 use pico_nbt::{IndexMap, Value};
+use pico_precomputed_registries::PrecomputedRegistries;
 use pico_registries::Identifier;
-use pico_registries::registry_provider::DimensionInfo;
+use pico_registries::registry_provider::{
+    Dimension as RegistryDimension, DimensionInfo, RegistryProvider,
+};
+use pico_structures::prelude::{Schematic, World};
 use pico_text_component::prelude::{Component, parse_mini_message};
 use std::sync::{Arc, LazyLock};
 
@@ -592,4 +596,118 @@ fn lobby_heavy_config_toml() -> String {
         .map(|index| format!("<gray>Line {index}: <green>{{online}}</green>"))
         .collect();
     toml::to_string_pretty(&config).expect("serialize lobby-heavy config")
+}
+
+/// Versions reported by [`spawn_chunk_cache_report`].
+pub const SPAWN_REPORT_VERSIONS: [ProtocolVersion; 6] = [
+    ProtocolVersion::V1_8,
+    ProtocolVersion::V1_12_2,
+    ProtocolVersion::V1_16_4,
+    ProtocolVersion::V1_17_1,
+    ProtocolVersion::V1_18_2,
+    ProtocolVersion::V26_3,
+];
+
+static SPAWN_WORLD: LazyLock<Arc<World>> = LazyLock::new(|| {
+    let internal_mapping = blocks_report::load_internal_mapping().expect("load internal mapping");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/schematics/spawn.schem");
+    let schematic =
+        Schematic::load_schematic_file(&path, &internal_mapping).expect("load spawn schematic");
+    Arc::new(World::from_schematic(&schematic).expect("build world"))
+});
+
+/// Encodes (through `cache`) the chunk packets a client of `version` receives
+/// when joining with the default config (overworld, spawn in chunk 0,0,
+/// `data/schematics/spawn.schem`).
+pub fn spawn_chunk_packets(
+    cache: &ChunkPacketCache,
+    version: ProtocolVersion,
+    view_distance: i32,
+) -> Arc<[RawPacket]> {
+    let registries = PrecomputedRegistries::new(version);
+    let biome_id = registries
+        .get_biome_protocol_id(&Identifier::vanilla_unchecked("plains"))
+        .unwrap_or(1);
+    let biome_id = i32::try_from(biome_id).expect("biome id");
+    let dimension_info = registries
+        .get_dimension_info(RegistryDimension::Overworld)
+        .unwrap_or_else(|_| dimension_info());
+    let key = ChunkPacketCacheKey::new(
+        version,
+        view_distance,
+        (0, 0),
+        Dimension::Overworld,
+        biome_id,
+        &dimension_info,
+    );
+    cache
+        .get_or_encode(key, version, || {
+            CircularChunkPacketIterator::new(
+                (0, 0),
+                view_distance,
+                Some(Arc::clone(&SPAWN_WORLD)),
+                biome_id,
+                &dimension_info,
+                true,
+                version,
+            )
+        })
+        .expect("encode spawn chunks")
+}
+
+/// `(packet count, total bytes)` of [`spawn_chunk_packets`].
+pub fn spawn_chunk_cache_bytes(version: ProtocolVersion, view_distance: i32) -> (usize, usize) {
+    let packets = spawn_chunk_packets(&ChunkPacketCache::default(), version, view_distance);
+    (packets.len(), cached_packet_bytes(&packets))
+}
+
+/// Table of [`spawn_chunk_cache_bytes`] for the representative versions at
+/// view distances 2 and 8, plus the bytes a single cache holding every
+/// supported version would reference vs. keep resident after interning.
+pub fn spawn_chunk_cache_report() -> String {
+    use std::fmt::Write;
+
+    let mut report = String::from("version   vd  packets      bytes\n");
+    for version in SPAWN_REPORT_VERSIONS {
+        for view_distance in [2, 8] {
+            let (count, bytes) = spawn_chunk_cache_bytes(version, view_distance);
+            let _ = writeln!(
+                report,
+                "{:<9} {view_distance:>2} {count:>8} {bytes:>10}",
+                version.to_string()
+            );
+        }
+    }
+
+    let all_versions: Vec<ProtocolVersion> = (0..=ProtocolVersion::latest().version_number())
+        .filter_map(|number| ProtocolVersion::try_from(number).ok())
+        .collect();
+    for view_distances in [&[2][..], &[8], &[2, 8]] {
+        let cache = ChunkPacketCache::default();
+        let mut referenced = 0;
+        for &version in &all_versions {
+            for &view_distance in view_distances {
+                referenced +=
+                    cached_packet_bytes(&spawn_chunk_packets(&cache, version, view_distance));
+            }
+        }
+        let _ = writeln!(
+            report,
+            "all {} versions, vd {view_distances:?}: {referenced} bytes referenced, {} resident",
+            all_versions.len(),
+            cache.resident_bytes()
+        );
+    }
+    report
+}
+
+#[cfg(test)]
+mod spawn_report_tests {
+    /// `cargo test -p pico_lobby --features bench_support --lib spawn_chunk_cache_report -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement helper: prints cached chunk bytes for the default spawn"]
+    fn spawn_chunk_cache_report() {
+        println!("{}", super::spawn_chunk_cache_report());
+    }
 }

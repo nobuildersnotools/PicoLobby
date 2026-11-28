@@ -2,10 +2,12 @@ use crate::server::packet_registry::{PacketRegistry, PacketRegistryEncodeError};
 use minecraft_protocol::prelude::{Dimension, ProtocolVersion};
 use net::raw_packet::RawPacket;
 use pico_registries::registry_provider::DimensionInfo;
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChunkPacketCacheKey {
@@ -88,12 +90,50 @@ fn chunk_packet_cache_key_hash(
 type CachedChunkPackets = Arc<[RawPacket]>;
 type CacheCell = OnceLock<Result<CachedChunkPackets, String>>;
 
+/// A cached packet compared and hashed by its encoded bytes, so identical
+/// packets from different cache entries share one allocation.
+///
+/// Entries are never evicted, so the intern table holds strong references:
+/// everything it keeps alive is also referenced by some cache entry.
+struct InternedPacket(RawPacket);
+
+impl PartialEq for InternedPacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.bytes() == other.0.bytes()
+    }
+}
+
+impl Eq for InternedPacket {}
+
+impl Hash for InternedPacket {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.bytes().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for InternedPacket {
+    fn borrow(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
 #[derive(Default)]
 pub struct ChunkPacketCache {
     packets: RwLock<HashMap<ChunkPacketCacheKey, Arc<CacheCell>>>,
+    /// Packets that encode to the same bytes are stored once. Different view
+    /// distances / spawn chunks of one version share most chunks, and versions
+    /// with the same packet id and layout produce identical packets.
+    interned: Mutex<HashSet<InternedPacket>>,
 }
 
 impl ChunkPacketCache {
+    /// Returns the encoded packets for `key`, building them with
+    /// `build_packets` on first use.
+    ///
+    /// Building a large view distance takes a while. When called on a
+    /// multi-threaded Tokio runtime, the build (and any wait for another
+    /// connection building the same key) runs via `block_in_place`, so the
+    /// worker's other tasks move to another thread instead of stalling.
     pub fn get_or_encode<I, F>(
         &self,
         key: ChunkPacketCacheKey,
@@ -105,7 +145,18 @@ impl ChunkPacketCache {
         F: FnOnce() -> I,
     {
         let cell = self.get_or_create_cell(key);
-        match cell.get_or_init(|| encode_packets(protocol_version, build_packets())) {
+        let result = cell.get().map_or_else(
+            || {
+                run_blocking(|| {
+                    cell.get_or_init(|| {
+                        encode_packets(protocol_version, build_packets())
+                            .map(|packets| self.intern(packets))
+                    })
+                })
+            },
+            |result| result,
+        );
+        match result {
             Ok(packets) => Ok(Arc::clone(packets)),
             Err(err) => Err(err.clone()),
         }
@@ -128,6 +179,15 @@ impl ChunkPacketCache {
         })
     }
 
+    /// Total bytes held by the cache's unique packets.
+    #[allow(dead_code)]
+    pub fn resident_bytes(&self) -> usize {
+        lock(&self.interned)
+            .iter()
+            .map(|packet| packet.0.size())
+            .sum()
+    }
+
     fn get_or_create_cell(&self, key: ChunkPacketCacheKey) -> Arc<CacheCell> {
         if let Some(cell) = self
             .packets
@@ -145,16 +205,48 @@ impl ChunkPacketCache {
         Arc::clone(cache.entry(key).or_default())
     }
 
+    fn intern(&self, packets: Vec<RawPacket>) -> CachedChunkPackets {
+        let mut interned = lock(&self.interned);
+        packets
+            .into_iter()
+            .map(|packet| {
+                let existing = interned.get(packet.bytes()).map(|entry| entry.0.clone());
+                existing.unwrap_or_else(|| {
+                    interned.insert(InternedPacket(packet.clone()));
+                    packet
+                })
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.packets.read().map_or(0, |cache| cache.len())
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs `f`, telling a multi-threaded Tokio runtime that this thread is about
+/// to block. Outside a runtime, or on a current-thread runtime (where
+/// `block_in_place` is unavailable), `f` simply runs inline.
+fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 fn encode_packets<I>(
     protocol_version: ProtocolVersion,
     packets: I,
-) -> Result<CachedChunkPackets, String>
+) -> Result<Vec<RawPacket>, String>
 where
     I: IntoIterator<Item = PacketRegistry>,
 {
@@ -165,8 +257,7 @@ where
                 .encode_packet(protocol_version)
                 .map_err(|err: PacketRegistryEncodeError| err.to_string())
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Into::into)
+        .collect()
 }
 
 #[cfg(test)]
@@ -262,5 +353,68 @@ mod tests {
 
         assert_eq!(cache.len(), 2);
         assert_ne!(v1_20_5[0].bytes(), v1_19[0].bytes());
+    }
+
+    fn key_with_view_distance(
+        protocol_version: ProtocolVersion,
+        view_distance: i32,
+    ) -> ChunkPacketCacheKey {
+        ChunkPacketCacheKey::new(
+            protocol_version,
+            view_distance,
+            (0, 0),
+            Dimension::Overworld,
+            1,
+            &dimension_info(),
+        )
+    }
+
+    #[test]
+    fn identical_packets_share_storage_across_entries() {
+        let cache = ChunkPacketCache::default();
+        let protocol_version = ProtocolVersion::V1_20_5;
+        let encode = |view_distance| {
+            cache
+                .get_or_encode(
+                    key_with_view_distance(protocol_version, view_distance),
+                    protocol_version,
+                    || {
+                        CircularChunkPacketIterator::new(
+                            (0, 0),
+                            view_distance,
+                            None,
+                            1,
+                            &dimension_info(),
+                            true,
+                            protocol_version,
+                        )
+                    },
+                )
+                .unwrap()
+        };
+
+        let near = encode(0);
+        let far = encode(1);
+
+        assert_eq!(cache.len(), 2);
+        // The spiral starts at the center chunk for both view distances.
+        assert_eq!(near[0].bytes(), far[0].bytes());
+        assert_eq!(near[0].bytes().as_ptr(), far[0].bytes().as_ptr());
+        let unique: usize = far.iter().map(RawPacket::size).sum();
+        assert_eq!(cache.resident_bytes(), unique);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn builds_on_a_multi_threaded_runtime() {
+        let cache = ChunkPacketCache::default();
+        let protocol_version = ProtocolVersion::V1_20_5;
+
+        let packets = cache
+            .get_or_encode(key(protocol_version), protocol_version, || {
+                iterator(protocol_version)
+            })
+            .unwrap();
+
+        assert_eq!(packets.len(), 1);
     }
 }
