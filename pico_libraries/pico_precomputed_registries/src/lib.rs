@@ -149,8 +149,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minecraft_26_3_bundled_payloads_match_runtime_registry_data() {
-        let version = ProtocolVersion::V26_3;
+    fn minecraft_26_4_sends_dispense_behavior_and_static_registry_tags() {
+        let provider = PrecomputedRegistries::new(ProtocolVersion::V26_4);
+        let data = provider.get_registry_data_v1_20_5().unwrap();
+        let tags = provider.get_tagged_registries().unwrap();
+        assert!(
+            data.iter()
+                .any(|(id, entries)| id.thing == "dispense_behavior" && !entries.is_empty())
+        );
+        for name in ["entity_type", "item"] {
+            assert!(!data.iter().any(|(id, _)| id.thing == name));
+            assert!(
+                tags.iter()
+                    .any(|registry| registry.registry_id.thing == name
+                        && registry.tags.iter().any(|tag| !tag.ids.is_empty()))
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_payloads_match_runtime_registry_data() {
+        for version in [ProtocolVersion::V26_3, ProtocolVersion::V26_4] {
+            check_bundled_payloads(version);
+        }
+    }
+
+    fn check_bundled_payloads(version: ProtocolVersion) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/generated");
         let runtime =
             pico_registries::registry_provider::RuntimeRegistryProvider::new(&root, version)
@@ -259,6 +283,7 @@ mod tests {
         for (version, ladder, vine) in [
             (ProtocolVersion::V26_2, 221, 366),
             (ProtocolVersion::V26_3, 266, 416),
+            (ProtocolVersion::V26_4, 266, 420),
         ] {
             let provider = PrecomputedRegistries::new(version);
             let tagged = provider.get_tagged_registries().unwrap();

@@ -4,7 +4,7 @@
 
 **An ultra-lightweight, multi-version Minecraft lobby server written in Rust - a fork of PicoLimbo.**
 
-*Supports versions 1.7.2 - 26.3*
+*Supports versions 1.7.2 - 26.4*
 
 </div>
 

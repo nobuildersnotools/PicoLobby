@@ -8,6 +8,7 @@ Snapshots and pre-releases are not supported.
 
 | Game Version   | Protocol version | Supported          |
 |----------------|------------------|--------------------|
+| 26.4          | 778              | :white_check_mark: |
 | 26.3          | 777              | :white_check_mark: |
 | 26.2          | 776              | :white_check_mark: |
 | 26.1-26.1.2    | 775              | :white_check_mark: |

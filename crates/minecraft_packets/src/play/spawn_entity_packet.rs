@@ -36,7 +36,9 @@ impl SpawnEntityPacket {
 }
 
 fn player_entity_type_id(version: ProtocolVersion) -> i32 {
-    if version.is_after_inclusive(ProtocolVersion::V26_3) {
+    if version.is_after_inclusive(ProtocolVersion::V26_4) {
+        161
+    } else if version.is_after_inclusive(ProtocolVersion::V26_3) {
         159
     } else if version.is_after_inclusive(ProtocolVersion::V26_2) {
         // 26.2 inserted a new entity type before `minecraft:player`, shifting
@@ -122,5 +124,6 @@ mod tests {
         assert_eq!(player_entity_type_id(ProtocolVersion::V26_1), 155);
         assert_eq!(player_entity_type_id(ProtocolVersion::V26_2), 156);
         assert_eq!(player_entity_type_id(ProtocolVersion::V26_3), 159);
+        assert_eq!(player_entity_type_id(ProtocolVersion::V26_4), 161);
     }
 }

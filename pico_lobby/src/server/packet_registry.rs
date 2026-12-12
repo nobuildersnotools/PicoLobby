@@ -672,20 +672,32 @@ mod tests {
     use pico_text_component::prelude::Component;
 
     #[test]
-    fn minecraft_26_3_swing_uses_new_packets() {
-        let version = ProtocolVersion::V26_3;
-        let raw = PacketRegistry::SwingAnimation(AnimatePacket::main_hand(300))
-            .encode_packet(version)
-            .unwrap();
-        assert_eq!(raw.packet_id(), Some(123));
-        assert_eq!(raw.data(), &[172, 2, 0, 1, 6]);
-        let raw = RawPacket::from_bytes(46, &[]);
-        let PacketRegistry::Punch(packet) =
-            PacketRegistry::decode_packet(version, State::Play, raw).unwrap()
-        else {
-            panic!("expected punch");
-        };
-        assert!(packet.triggers_main_hand_swing(300, version));
+    fn login_compression_survives_26_4_packet_rename() {
+        for version in [ProtocolVersion::V26_3, ProtocolVersion::V26_4] {
+            let raw = PacketRegistry::SetCompression(SetCompressionPacket::new(256))
+                .encode_packet(version)
+                .unwrap();
+            assert_eq!(raw.packet_id(), Some(3));
+            assert_eq!(raw.data(), &[128, 2]);
+        }
+    }
+
+    #[test]
+    fn minecraft_26_3_and_26_4_swing_packets() {
+        for (version, id) in [(ProtocolVersion::V26_3, 123), (ProtocolVersion::V26_4, 124)] {
+            let raw = PacketRegistry::SwingAnimation(AnimatePacket::main_hand(300))
+                .encode_packet(version)
+                .unwrap();
+            assert_eq!(raw.packet_id(), Some(id));
+            assert_eq!(raw.data(), &[172, 2, 0, 1, 6]);
+            let raw = RawPacket::from_bytes(46, &[]);
+            let PacketRegistry::Punch(packet) =
+                PacketRegistry::decode_packet(version, State::Play, raw).unwrap()
+            else {
+                panic!("expected punch");
+            };
+            assert!(packet.triggers_main_hand_swing(300, version));
+        }
     }
 
     #[test]

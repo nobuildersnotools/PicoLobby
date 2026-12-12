@@ -110,6 +110,7 @@ fn schematic_versions_preserve_head_profiles_and_nbt_types() {
             ProtocolVersion::V1_21_5,
             ProtocolVersion::V26_1,
             ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
         ] {
             assert_eq!(transmitted(&schematic, version), data);
         }
@@ -216,6 +217,7 @@ fn legacy_signs_keep_formatted_text_without_optional_color_or_glow() {
             ProtocolVersion::V1_21_5,
             ProtocolVersion::V26_1,
             ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
         ] {
             let data = transmitted(&schematic, version);
             let lines = field(field(&data, "front_text"), "messages")

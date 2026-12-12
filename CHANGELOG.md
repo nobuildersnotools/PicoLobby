@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support for Minecraft Java Edition 26.4 (protocol 778)
+
 ### Fixed
 
 - Inbound packets could be lost (desyncing the connection) when a broadcast or keep-alive arrived while a packet was only partially received

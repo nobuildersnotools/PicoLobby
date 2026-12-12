@@ -259,6 +259,19 @@ impl ParserProperties {
         }
     }
 
+    /// Protocol IDs from the 26.4 `minecraft:command_argument_type` registry.
+    fn registry_id(&self) -> VarInt {
+        match self {
+            Self::Float { .. } => VarInt::new(15),
+            Self::Integer { .. } => VarInt::new(24),
+            Self::String { behavior } => match behavior {
+                StringBehavior::SingleWord => VarInt::new(62),
+                StringBehavior::QuotablePhrase => VarInt::new(42),
+                StringBehavior::GreedyPhrase => VarInt::new(20),
+            },
+        }
+    }
+
     fn identifier(&self) -> Identifier {
         match self {
             ParserProperties::Float { .. } => Identifier::new_unchecked("brigadier", "float"),
@@ -294,7 +307,11 @@ impl EncodePacket for ParserProperties {
         writer: &mut BinaryWriter,
         protocol_version: ProtocolVersion,
     ) -> Result<(), BinaryWriterError> {
-        if protocol_version.is_after_inclusive(ProtocolVersion::V1_19) {
+        let registry_based = protocol_version.is_after_inclusive(ProtocolVersion::V26_4);
+
+        if registry_based {
+            self.registry_id().encode(writer, protocol_version)?;
+        } else if protocol_version.is_after_inclusive(ProtocolVersion::V1_19) {
             self.id().encode(writer, protocol_version)?
         } else {
             self.identifier().encode(writer, protocol_version)?
@@ -312,7 +329,9 @@ impl EncodePacket for ParserProperties {
                 max.encode(writer, protocol_version)?;
             }
             ParserProperties::String { behavior } => {
-                (*behavior as i8).encode(writer, protocol_version)?;
+                if !registry_based {
+                    (*behavior as i8).encode(writer, protocol_version)?;
+                }
             }
         }
         Ok(())
@@ -353,5 +372,44 @@ impl NodeFlagsBuilder {
 
     const fn build(self) -> i8 {
         self.flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_argument_registry_ids_since_26_4() {
+        for (parser, old, new) in [
+            (ParserProperties::float(0.0, 1.0), 1, 15),
+            (ParserProperties::integer(0, 1), 3, 24),
+            (ParserProperties::string(StringBehavior::SingleWord), 5, 62),
+            (
+                ParserProperties::string(StringBehavior::QuotablePhrase),
+                5,
+                42,
+            ),
+            (
+                ParserProperties::string(StringBehavior::GreedyPhrase),
+                5,
+                20,
+            ),
+        ] {
+            let mut previous = BinaryWriter::default();
+            let mut current = BinaryWriter::default();
+            parser
+                .encode(&mut previous, ProtocolVersion::V26_3)
+                .unwrap();
+            parser.encode(&mut current, ProtocolVersion::V26_4).unwrap();
+            assert_eq!(previous.as_slice()[0], old);
+            assert_eq!(current.as_slice()[0], new);
+            if let ParserProperties::String { behavior } = parser {
+                assert_eq!(previous.as_slice(), &[old, behavior as u8]);
+                assert_eq!(current.as_slice(), &[new]);
+            } else {
+                assert_eq!(&previous.as_slice()[1..], &current.as_slice()[1..]);
+            }
+        }
     }
 }

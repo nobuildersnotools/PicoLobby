@@ -295,11 +295,15 @@ fn generate_encode_impl(
                 let version_number = ProtocolVersion::from_str(version_name)
                     .expect("Failed to parse version name")
                     .version_number();
+                let report_name = match (state_str.as_str(), packet_name.as_str()) {
+                    ("login", "minecraft:login_compression") if version_number >= 778 => "minecraft:setup_compression",
+                    _ => packet_name,
+                };
                 let packet_info = report
                     .0
                     .get(state_str)
                     .and_then(|directions| directions.get("clientbound"))
-                    .and_then(|packets| packets.get(packet_name));
+                    .and_then(|packets| packets.get(report_name));
 
                 packet_info
                     .map(|packet_info| packet_info.protocol_id)

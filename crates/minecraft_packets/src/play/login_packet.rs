@@ -584,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn login_26_4_omits_seed_and_debug_flag() {
+        let packet = LoginPacket::with_dimension_index(Dimension::Overworld, 0).set_game_mode(
+            ProtocolVersion::V26_4,
+            2,
+            false,
+        );
+        let mut previous = BinaryWriter::default();
+        let mut current = BinaryWriter::default();
+        packet
+            .encode(&mut previous, ProtocolVersion::V26_3)
+            .unwrap();
+        packet.encode(&mut current, ProtocolVersion::V26_4).unwrap();
+        let prefix = previous.as_slice().len() - 17;
+        assert_eq!(
+            &current.as_slice()[..prefix],
+            &previous.as_slice()[..prefix]
+        );
+        assert_eq!(&current.as_slice()[prefix..], &[2, 0, 1, 0, 0, 63, 0, 1]);
+    }
+
+    #[test]
     fn login_packet() {
         let snapshots = expected_snapshots();
 
