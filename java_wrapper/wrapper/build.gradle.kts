@@ -48,7 +48,7 @@ tasks.jar {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
-val libName: String by project
+val libName = project.property("libName") as String
 
 val templateSource = file("src/main/templates")
 val templateDest: Provider<Directory> = layout.buildDirectory.dir("generated/sources/templates")

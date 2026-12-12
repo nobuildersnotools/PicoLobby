@@ -1,0 +1,3 @@
+[env]
+# Bundle AWS-LC so binaries also run on hosts without libcrypto-awslc.so.
+AWS_LC_SYS_USE_SYSTEM = "0"
