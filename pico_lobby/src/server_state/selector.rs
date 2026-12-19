@@ -417,6 +417,7 @@ mod tests {
             (ProtocolVersion::V26_1, 1035),
             (ProtocolVersion::V26_3, 1151),
             (ProtocolVersion::V26_4, 1175),
+            (ProtocolVersion::V26_4_1, 1175),
             (ProtocolVersion::V26_2, 1063), // 26.2 shifted item IDs vs 26.1
         ] {
             assert_eq!(

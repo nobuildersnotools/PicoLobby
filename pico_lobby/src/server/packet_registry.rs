@@ -673,7 +673,11 @@ mod tests {
 
     #[test]
     fn login_compression_survives_26_4_packet_rename() {
-        for version in [ProtocolVersion::V26_3, ProtocolVersion::V26_4] {
+        for version in [
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
+        ] {
             let raw = PacketRegistry::SetCompression(SetCompressionPacket::new(256))
                 .encode_packet(version)
                 .unwrap();
@@ -684,7 +688,11 @@ mod tests {
 
     #[test]
     fn minecraft_26_3_and_26_4_swing_packets() {
-        for (version, id) in [(ProtocolVersion::V26_3, 123), (ProtocolVersion::V26_4, 124)] {
+        for (version, id) in [
+            (ProtocolVersion::V26_3, 123),
+            (ProtocolVersion::V26_4, 124),
+            (ProtocolVersion::V26_4_1, 124),
+        ] {
             let raw = PacketRegistry::SwingAnimation(AnimatePacket::main_hand(300))
                 .encode_packet(version)
                 .unwrap();

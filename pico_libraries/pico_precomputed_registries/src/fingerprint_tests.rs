@@ -117,6 +117,7 @@ fn registry_fingerprint(version: ProtocolVersion) -> u64 {
 
 /// `(version, item fingerprint, registry fingerprint)`.
 const EXPECTED: &[(&str, u64, u64)] = &[
+    ("V26_4_1", 0xbc60_fb1c_736b_ede2, 0xe24f_5ea6_8fa5_d3cb),
     ("V26_4", 0xbc60_fb1c_736b_ede2, 0xe24f_5ea6_8fa5_d3cb),
     ("V26_3", 0x28ed_9198_dc9b_2744, 0xe297_1f08_f63b_dd81),
     ("V26_2", 0xa9e0_c733_ac52_b2e9, 0xb510_3e6b_8e37_27b2),

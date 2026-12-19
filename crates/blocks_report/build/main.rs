@@ -147,9 +147,12 @@ fn main() -> anyhow::Result<()> {
         pub fn get_block_entity_lookup(protocol_version: minecraft_protocol::prelude::ProtocolVersion) -> BlockEntityTypeLookup {
             use minecraft_protocol::prelude::ProtocolVersion;
 
-            // Find closest version that has data to the requested version
+            // Find closest version that has data to the requested version. Older
+            // versions fall back to the newest table; `latest()` may share another
+            // version's data and so have no table of its own.
             let available = [#(ProtocolVersion::#entity_version_idents),*];
             let closest = available.iter().rev().find(|&&v| v <= protocol_version).copied()
+                .or_else(|| available.last().copied())
                 .unwrap_or(ProtocolVersion::latest());
 
             let type_map: &'static [(&'static str, i32)] = match closest {

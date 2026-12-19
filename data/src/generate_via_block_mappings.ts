@@ -63,6 +63,7 @@ const PRE_FLATTENING = new Set(["1.12"]);
 // block table it should use. Sub-versions that share block states with a release
 // Via does not publish separately are folded onto the nearest published version.
 const VARIANT_TO_VIA: Record<string, string> = {
+    V26_4_1: "26.4",
     V26_4: "26.4",
     V26_3: "26.3",
     V26_2: "26.2",

@@ -5,6 +5,8 @@ use std::cmp::PartialEq;
 #[repr(i32)]
 pub enum ProtocolVersion {
     #[default]
+    #[pvn(packets = V26_4, data = V26_4)]
+    V26_4_1 = 779,
     V26_4 = 778,
     V26_3 = 777,
     V26_2 = 776,
@@ -154,15 +156,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minecraft_26_4_is_latest_stable() {
+    fn minecraft_26_4_1_is_latest_stable() {
+        assert_eq!(
+            ProtocolVersion::try_from(779).unwrap(),
+            ProtocolVersion::V26_4_1
+        );
+        assert_eq!(ProtocolVersion::default(), ProtocolVersion::V26_4_1);
+        assert_eq!(ProtocolVersion::latest(), ProtocolVersion::V26_4_1);
+        assert_eq!(ProtocolVersion::V26_4_1.humanize(), "26.4.1");
+        assert!(ProtocolVersion::V26_4_1 > ProtocolVersion::V26_4);
+    }
+
+    #[test]
+    fn minecraft_26_4_1_reuses_26_4_packets_and_data() {
+        // 26.4.1 (protocol 779) only changed serverbound `set_game_rule` and
+        // length caps on `mod_list`; reports, registries and tags match 26.4.
+        assert_eq!(ProtocolVersion::V26_4_1.packets(), ProtocolVersion::V26_4);
+        assert_eq!(ProtocolVersion::V26_4_1.data(), ProtocolVersion::V26_4);
         assert_eq!(
             ProtocolVersion::try_from(778).unwrap(),
             ProtocolVersion::V26_4
         );
-        assert_eq!(ProtocolVersion::default(), ProtocolVersion::V26_4);
-        assert_eq!(ProtocolVersion::latest(), ProtocolVersion::V26_4);
-        assert_eq!(ProtocolVersion::V26_4.humanize(), "26.4");
-        assert!(ProtocolVersion::V26_4 > ProtocolVersion::V26_3);
     }
 
     #[test]

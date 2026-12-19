@@ -104,6 +104,7 @@ mod tests {
             ProtocolVersion::V26_2,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             assert_eq!(native_id("minecraft:air", version), 0, "air on {version:?}");
             assert_eq!(
@@ -247,6 +248,7 @@ mod tests {
     /// `(version, block mapping fingerprint, block entity fingerprint)`, including
     /// states introduced through 26.4.
     const EXPECTED: &[(&str, u64, u64)] = &[
+        ("V26_4_1", 0x8b02_26aa_66f6_8077, 0x3da4_3752_2b8a_25fe),
         ("V26_4", 0x8b02_26aa_66f6_8077, 0x3da4_3752_2b8a_25fe),
         ("V26_3", 0x9d73_e41f_4faa_2331, 0x3da4_3752_2b8a_25fe),
         ("V26_2", 0xd16e_b82e_4319_b753, 0x3da4_3752_2b8a_25fe),
@@ -338,6 +340,7 @@ mod tests {
             ProtocolVersion::V26_2,
             ProtocolVersion::V26_3,
             ProtocolVersion::V26_4,
+            ProtocolVersion::V26_4_1,
         ] {
             assert!(
                 get_block_report_id_mapping(version).is_ok(),
