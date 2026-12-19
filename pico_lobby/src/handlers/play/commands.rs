@@ -132,10 +132,7 @@ fn run_command(
                         host,
                         port
                     );
-                    let packet = TransferPacket {
-                        host,
-                        port: VarInt::from(i32::from(port)),
-                    };
+                    let packet = TransferPacket::new(&host, &VarInt::from(i32::from(port)));
                     batch.queue(|| PacketRegistry::Transfer(packet));
                 } else {
                     warn!(
