@@ -93,11 +93,7 @@ impl EncodePacket for MoveEntityPosPacket {
         protocol_version: ProtocolVersion,
     ) -> Result<(), BinaryWriterError> {
         encode_entity_id(&self.entity_id, writer, protocol_version)?;
-        if protocol_version.is_after_inclusive(ProtocolVersion::V26_3) {
-            // One interpolation step; bit 0 is on-ground, bit 1 omits the step count.
-            VarInt::new(2 | i32::from(self.on_ground)).encode(writer, protocol_version)?;
-            VarInt::new(3).encode(writer, protocol_version)?;
-        }
+        encode_step_header(self.on_ground, writer, protocol_version)?;
         if protocol_version.is_before_inclusive(ProtocolVersion::V1_8) {
             legacy_scaled_delta_from_modern_units(self.delta_x).encode(writer, protocol_version)?;
             legacy_scaled_delta_from_modern_units(self.delta_y).encode(writer, protocol_version)?;
@@ -151,11 +147,7 @@ impl EncodePacket for MoveEntityPosRotPacket {
         protocol_version: ProtocolVersion,
     ) -> Result<(), BinaryWriterError> {
         encode_entity_id(&self.entity_id, writer, protocol_version)?;
-        if protocol_version.is_after_inclusive(ProtocolVersion::V26_3) {
-            // One interpolation step; bit 0 is on-ground, bit 1 omits the step count.
-            VarInt::new(2 | i32::from(self.on_ground)).encode(writer, protocol_version)?;
-            VarInt::new(3).encode(writer, protocol_version)?;
-        }
+        encode_step_header(self.on_ground, writer, protocol_version)?;
         if protocol_version.is_before_inclusive(ProtocolVersion::V1_8) {
             legacy_scaled_delta_from_modern_units(self.delta_x).encode(writer, protocol_version)?;
             legacy_scaled_delta_from_modern_units(self.delta_y).encode(writer, protocol_version)?;
@@ -211,6 +203,30 @@ impl EncodePacket for MoveEntityRotPacket {
     }
 }
 
+/// Ticks the single interpolation step spans; vanilla lerps players over 3 ticks.
+const INTERPOLATION_STEP_TICKS: i32 = 3;
+
+/// 26.3+ moves carry a stepped position path: a VarInt packing
+/// `on_ground | step_count << 1`, then (26.4+, when `step_count > 0`) a
+/// `start_immediately` boolean, then per step a VarInt tick count before the
+/// three delta shorts. We always send one step. `start_immediately = false`
+/// queues it behind any running interpolation, matching 26.3, which had no flag.
+fn encode_step_header(
+    on_ground: bool,
+    writer: &mut BinaryWriter,
+    protocol_version: ProtocolVersion,
+) -> Result<(), BinaryWriterError> {
+    if !protocol_version.is_after_inclusive(ProtocolVersion::V26_3) {
+        return Ok(());
+    }
+    const STEP_COUNT: i32 = 1;
+    VarInt::new(STEP_COUNT << 1 | i32::from(on_ground)).encode(writer, protocol_version)?;
+    if protocol_version.is_after_inclusive(ProtocolVersion::V26_4) {
+        false.encode(writer, protocol_version)?;
+    }
+    VarInt::new(INTERPOLATION_STEP_TICKS).encode(writer, protocol_version)
+}
+
 pub fn encode_entity_id(
     entity_id: &VarInt,
     writer: &mut BinaryWriter,
@@ -237,6 +253,15 @@ mod tests {
         for (version, expected) in [
             (ProtocolVersion::V26_2, vec![1, 0, 1, 255, 254, 0, 3, 1]),
             (ProtocolVersion::V26_3, vec![1, 3, 3, 0, 1, 255, 254, 0, 3]),
+            // 26.4 inserts `start_immediately` before the step's tick count.
+            (
+                ProtocolVersion::V26_4,
+                vec![1, 3, 0, 3, 0, 1, 255, 254, 0, 3],
+            ),
+            (
+                ProtocolVersion::V26_4_1,
+                vec![1, 3, 0, 3, 0, 1, 255, 254, 0, 3],
+            ),
         ] {
             let mut writer = BinaryWriter::default();
             MoveEntityPosPacket::new(1, delta, true)
@@ -244,11 +269,22 @@ mod tests {
                 .unwrap();
             assert_eq!(writer.as_slice(), expected, "{version:?}");
         }
-        let mut writer = BinaryWriter::default();
-        MoveEntityPosRotPacket::new(1, delta, 90.0, 180.0, false)
-            .encode(&mut writer, ProtocolVersion::V26_3)
-            .unwrap();
-        assert_eq!(writer.as_slice(), &[1, 2, 3, 0, 1, 255, 254, 0, 3, 64, 128]);
+        for (version, expected) in [
+            (
+                ProtocolVersion::V26_3,
+                vec![1, 2, 3, 0, 1, 255, 254, 0, 3, 64, 128],
+            ),
+            (
+                ProtocolVersion::V26_4,
+                vec![1, 2, 0, 3, 0, 1, 255, 254, 0, 3, 64, 128],
+            ),
+        ] {
+            let mut writer = BinaryWriter::default();
+            MoveEntityPosRotPacket::new(1, delta, 90.0, 180.0, false)
+                .encode(&mut writer, version)
+                .unwrap();
+            assert_eq!(writer.as_slice(), expected, "{version:?}");
+        }
         for (version, expected) in [
             (ProtocolVersion::V26_2, [1, 64, 128, 1]),
             (ProtocolVersion::V26_3, [1, 1, 64, 128]),
